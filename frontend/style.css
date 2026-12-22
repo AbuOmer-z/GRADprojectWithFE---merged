@@ -1177,6 +1177,15 @@ svg {
   color: var(--emerald);
 }
 
+.report-task-details {
+  border-top: 1px solid var(--border-color);
+  overflow-x: auto;
+}
+
+.report-task-details .data-table {
+  min-width: 720px;
+}
+
 .status-badge {
   display: inline-block;
   padding: 3px 9px;

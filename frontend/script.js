@@ -2497,34 +2497,98 @@
 
   function renderReportLedger() {
     const isCeo = Boolean(currentUser && (currentUser.create_task || currentUser.role === "CEO"));
-    const tbody = getElementById("report-ledger-tbody");
+    const list = getElementById("report-ledger-list");
     const visibleReports = getReportsForAssignedTasks();
     if (!visibleReports.length) {
-      tbody.innerHTML = `<tr><td colspan="9" class="card-meta">No reports found for your assigned tasks.</td></tr>`;
+      list.innerHTML = `<div class="card-meta">No reports found for your assigned tasks.</div>`;
       return;
     }
-    tbody.innerHTML = visibleReports
-      .map(
-        (r) => `
-      <tr>
-        <td><span class="mono-code">${r.record_id}</span></td>
-        <td><strong>${r.task_id}</strong> ${escapeHtml(r.task_title)}</td>
-        <td>${escapeHtml(r.step || "—")}</td>
-        <td>${escapeHtml(r.report_type)}</td>
-        <td>${escapeHtml(r.author_name)}</td>
-        <td>${escapeHtml(r.content)}</td>
-        <td>${escapeHtml(r.date)}</td>
-        <td><span class="status-badge ${r.status === "VERIFIED" ? "completed" : "in-progress"}">${r.status}</span></td>
-        ${
-          isCeo
-            ? `<td><button type="button" class="btn-danger-outline del-rpt-btn" data-rpt-id="${r.db_report_id}">Delete</button></td>`
-            : `<td style="display:none;"></td>`
-        }
-      </tr>`
-      )
+
+    // Preserve which task dropdowns are open across periodic re-renders.
+    const openTaskIds = new Set(
+      [...list.querySelectorAll(".report-task-dropdown[open]")].map((d) => d.dataset.taskId)
+    );
+
+    // Group reports by their task, keeping the ledger's newest-first order.
+    const groups = [];
+    const groupByTaskId = new Map();
+    visibleReports.forEach((report) => {
+      const key = String(report.db_task_id ?? report.task_id ?? "unknown");
+      if (!groupByTaskId.has(key)) {
+        const group = {
+          taskId: key,
+          taskCode: report.task_id || "TSK-?",
+          taskTitle: report.task_title || "General Report",
+          reports: [],
+        };
+        groupByTaskId.set(key, group);
+        groups.push(group);
+      }
+      groupByTaskId.get(key).reports.push(report);
+    });
+
+    const actionHeader = isCeo ? "<th>Action</th>" : `<th style="display:none;"></th>`;
+
+    list.innerHTML = groups
+      .map((group) => {
+        const rows = group.reports
+          .map(
+            (r) => `
+          <tr>
+            <td><span class="mono-code">${r.record_id}</span></td>
+            <td>${escapeHtml(r.step || "—")}</td>
+            <td>${escapeHtml(r.report_type)}</td>
+            <td>${escapeHtml(r.author_name)}</td>
+            <td>${escapeHtml(r.content)}</td>
+            <td>${escapeHtml(r.date)}</td>
+            <td><span class="status-badge ${r.status === "VERIFIED" ? "completed" : "in-progress"}">${r.status}</span></td>
+            ${
+              isCeo
+                ? `<td><button type="button" class="btn-danger-outline del-rpt-btn" data-rpt-id="${r.db_report_id}">Delete</button></td>`
+                : `<td style="display:none;"></td>`
+            }
+          </tr>`
+          )
+          .join("");
+
+        const reportWord = group.reports.length === 1 ? "report" : "reports";
+        return `
+        <details
+          class="activity-task-dropdown report-task-dropdown"
+          data-task-id="${escapeHtml(group.taskId)}"
+          ${openTaskIds.has(group.taskId) ? "open" : ""}
+        >
+          <summary>
+            <span class="activity-task-main">
+              <span class="mono-code">${escapeHtml(group.taskCode)}</span>
+              <strong class="activity-task-title">${escapeHtml(group.taskTitle)}</strong>
+            </span>
+            <span class="activity-task-summary-meta">
+              <span class="step-progress-pill">${group.reports.length} ${reportWord}</span>
+            </span>
+          </summary>
+          <div class="report-task-details">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Record ID</th>
+                  <th>Step</th>
+                  <th>Type</th>
+                  <th>Author</th>
+                  <th>Content</th>
+                  <th>Date</th>
+                  <th>Status</th>
+                  ${actionHeader}
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </details>`;
+      })
       .join("");
 
-    tbody.querySelectorAll(".del-rpt-btn").forEach((btn) => {
+    list.querySelectorAll(".del-rpt-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const report = visibleReports.find(
           (item) => String(item.db_report_id) === String(btn.dataset.rptId)
