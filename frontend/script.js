@@ -2471,15 +2471,10 @@
       return;
     }
 
-    // Always attach the current step context to the report
+    // Attach the current step so the report is tied to the correct step in the ledger.
     const task = allTasks.find((t) => String(t.db_task_id) === String(task_id));
-    let fullContent = report_content;
-    if (task && task.steps?.length) {
-      const currentStep = task.steps[Number(task.current_step_index)];
-      if (currentStep) {
-        fullContent = `[${currentStep.step_id}: ${currentStep.step_name}] ${report_content}`;
-      }
-    }
+    const currentStep = task?.steps?.[Number(task.current_step_index)];
+    const step_id = currentStep?.db_step_id ?? null;
 
     try {
       await apiFetch("/reports/ledger", {
@@ -2488,7 +2483,8 @@
           task_id: Number(task_id),
           emp_id: Number(currentUser.emp_id),
           report_type,
-          report_content: fullContent,
+          report_content,
+          step_id,
         }),
       });
       getElementById("report-content-input").value = "";
@@ -2504,7 +2500,7 @@
     const tbody = getElementById("report-ledger-tbody");
     const visibleReports = getReportsForAssignedTasks();
     if (!visibleReports.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="card-meta">No reports found for your assigned tasks.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="card-meta">No reports found for your assigned tasks.</td></tr>`;
       return;
     }
     tbody.innerHTML = visibleReports
@@ -2513,6 +2509,7 @@
       <tr>
         <td><span class="mono-code">${r.record_id}</span></td>
         <td><strong>${r.task_id}</strong> ${escapeHtml(r.task_title)}</td>
+        <td>${escapeHtml(r.step || "—")}</td>
         <td>${escapeHtml(r.report_type)}</td>
         <td>${escapeHtml(r.author_name)}</td>
         <td>${escapeHtml(r.content)}</td>
@@ -2553,11 +2550,11 @@
   getElementById("export-reports-csv-btn").addEventListener("click", () => {
     const visibleReports = getReportsForAssignedTasks();
     if (!visibleReports.length) return;
-    const headers = ["Record ID", "Task ID", "Task Title", "Type", "Author", "Content", "Date", "Status"];
+    const headers = ["Record ID", "Task ID", "Task Title", "Type", "Step", "Author", "Content", "Date", "Status"];
     const lines = [
       headers.join(","),
       ...visibleReports.map((report) =>
-        [report.record_id, report.task_id, report.task_title, report.report_type, report.author_name, report.content, report.date, report.status]
+        [report.record_id, report.task_id, report.task_title, report.report_type, report.step, report.author_name, report.content, report.date, report.status]
           .map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`)
           .join(",")
       ),

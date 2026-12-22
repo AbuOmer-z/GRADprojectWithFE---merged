@@ -13,6 +13,7 @@ from database import (
     AssignmentModel,
     EmployeeModel,
     ReportModel,
+    StepModel,
     TaskModel,
     get_acting_ceo,
     get_db,
@@ -46,6 +47,7 @@ class ReportLedgerSubmitRequest(BaseModel):
     emp_id: int
     report_type: str
     report_content: str
+    step_id: Optional[int] = Field(None, description="Database STEP_ID of the step this report refers to")
 
 
 class StepVerifyRequest(BaseModel):
@@ -89,18 +91,39 @@ def _is_employee_assigned_to_task(db: Session, emp_id: int, numeric_task_id: int
 
 @router.get("/ledger")
 def get_report_ledger(db: Session = Depends(get_db)):
-    """Return report records with task and author labels for the report ledger."""
+    """Return report records with task, step, and author labels for the report ledger."""
     rows = (
-        db.query(ReportModel, ActivityModel.Task_Id, TaskModel.task_name, EmployeeModel.EMP_Name)
+        db.query(
+            ReportModel,
+            ActivityModel.Task_Id,
+            TaskModel.task_name,
+            EmployeeModel.EMP_Name,
+            StepModel.STEP_ID,
+            StepModel.Step_Name,
+        )
         .outerjoin(ActivityModel, ActivityModel.Activity_Id == ReportModel.Activity_Id)
+        .outerjoin(StepModel, StepModel.STEP_ID == ActivityModel.Step_Id)
         .outerjoin(TaskModel, TaskModel.Task_Id == ActivityModel.Task_Id)
         .outerjoin(EmployeeModel, EmployeeModel.EMP_ID == ReportModel.EMP_ID)
         .order_by(ReportModel.Reports_Id.desc())
         .all()
     )
 
+    # Build a STEP_ID -> "STP-XX" code map. Step codes are positional within each
+    # task (ordered by STEP_ID), matching the labels shown elsewhere in the UI.
+    step_rows = (
+        db.query(StepModel.Task_Id, StepModel.STEP_ID)
+        .order_by(StepModel.Task_Id.asc(), StepModel.STEP_ID.asc())
+        .all()
+    )
+    step_code_by_id = {}
+    count_by_task = {}
+    for step_task_id, step_id in step_rows:
+        count_by_task[step_task_id] = count_by_task.get(step_task_id, 0) + 1
+        step_code_by_id[step_id] = f"STP-{count_by_task[step_task_id]:02d}"
+
     ledger = []
-    for report, task_id, task_name, emp_name in rows:
+    for report, task_id, task_name, emp_name, step_db_id, step_name in rows:
         rtype = report.Report_Type or "Comment"
         created = report.Creation_Date
         date_str = (
@@ -108,6 +131,13 @@ def get_report_ledger(db: Session = Depends(get_db)):
             if hasattr(created, "strftime")
             else str(created or "")
         )
+        step_code = step_code_by_id.get(step_db_id)
+        if step_code and step_name:
+            step_label = f"{step_code}: {step_name}"
+        elif step_name:
+            step_label = step_name
+        else:
+            step_label = ""
         ledger.append(
             {
                 "db_report_id": report.Reports_Id,
@@ -116,6 +146,7 @@ def get_report_ledger(db: Session = Depends(get_db)):
                 "db_task_id": task_id,
                 "task_title": task_name or (f"Task #{task_id}" if task_id is not None else "General Report"),
                 "report_type": rtype,
+                "step": step_label,
                 "author_id": report.EMP_ID,
                 "author_name": emp_name or f"Employee #{report.EMP_ID}",
                 "content": report.Report_Content,
@@ -148,12 +179,25 @@ def create_report_ledger_entry(payload: ReportLedgerSubmitRequest, db: Session =
             detail="Access denied: You can only submit reports for tasks currently assigned to you.",
         )
 
-    target_act = (
-        db.query(ActivityModel)
-        .filter(ActivityModel.Task_Id == numeric_task_id)
-        .order_by(ActivityModel.Activity_Id.asc())
-        .first()
-    )
+    # Prefer the activity matching the submitted step so the report is tied to the
+    # correct step; fall back to the task's first activity when no step is given.
+    target_act = None
+    if payload.step_id is not None:
+        target_act = (
+            db.query(ActivityModel)
+            .filter(
+                ActivityModel.Task_Id == numeric_task_id,
+                ActivityModel.Step_Id == payload.step_id,
+            )
+            .first()
+        )
+    if target_act is None:
+        target_act = (
+            db.query(ActivityModel)
+            .filter(ActivityModel.Task_Id == numeric_task_id)
+            .order_by(ActivityModel.Activity_Id.asc())
+            .first()
+        )
     if not target_act:
         raise HTTPException(
             status_code=400,
