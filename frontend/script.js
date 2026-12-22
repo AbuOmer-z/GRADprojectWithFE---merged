@@ -2431,13 +2431,36 @@
     });
   }
 
+  function updateReportStepDisplay(taskDbId) {
+    const stepDisplay = getElementById("report-step-display");
+    const task = allTasks.find((t) => String(t.db_task_id) === String(taskDbId));
+    if (!task || !task.steps?.length) {
+      stepDisplay.value = "";
+      return;
+    }
+    const currentIdx = Number(task.current_step_index);
+    const currentStep = task.steps[currentIdx];
+    if (currentStep) {
+      stepDisplay.value = `${currentStep.step_id}: ${currentStep.step_name}`;
+    } else {
+      stepDisplay.value = "";
+    }
+  }
+
   function renderReportFormOptions() {
     const taskSelect = getElementById("report-task-select");
     const myTasks = getCurrentUserAssignedTasks();
     taskSelect.innerHTML = myTasks.length
       ? myTasks.map((task) => `<option value="${task.db_task_id}">${task.task_id} — ${escapeHtml(task.title)}</option>`).join("")
       : `<option value="">No assigned tasks available</option>`;
+    if (myTasks.length) {
+      updateReportStepDisplay(taskSelect.value);
+    }
   }
+
+  getElementById("report-task-select").addEventListener("change", () => {
+    updateReportStepDisplay(getElementById("report-task-select").value);
+  });
 
   getElementById("submit-report-btn").addEventListener("click", async () => {
     const task_id = getElementById("report-task-select").value;
@@ -2448,6 +2471,16 @@
       return;
     }
 
+    // Always attach the current step context to the report
+    const task = allTasks.find((t) => String(t.db_task_id) === String(task_id));
+    let fullContent = report_content;
+    if (task && task.steps?.length) {
+      const currentStep = task.steps[Number(task.current_step_index)];
+      if (currentStep) {
+        fullContent = `[${currentStep.step_id}: ${currentStep.step_name}] ${report_content}`;
+      }
+    }
+
     try {
       await apiFetch("/reports/ledger", {
         method: "POST",
@@ -2455,7 +2488,7 @@
           task_id: Number(task_id),
           emp_id: Number(currentUser.emp_id),
           report_type,
-          report_content,
+          report_content: fullContent,
         }),
       });
       getElementById("report-content-input").value = "";

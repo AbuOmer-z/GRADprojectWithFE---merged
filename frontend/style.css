@@ -1659,8 +1659,15 @@ dialog.native-modal-dialog.pert-dependency-dialog {
   gap: 14px;
 }
 
+.form-row-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 14px;
+}
+
 @media (max-width: 640px) {
-  .form-row-2 {
+  .form-row-2,
+  .form-row-3 {
     grid-template-columns: 1fr;
   }
 }
