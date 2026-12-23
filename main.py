@@ -54,14 +54,13 @@ import activity
 import reports
 import assignments
 import notifications
-import pert
 import rag
 from notifications import (
     create_report_notifications,
     create_task_assignment_notifications,
     create_task_deleted_notifications,
 )
-from sequential_generator import compute_pert_network
+from pert import compute_pert_network
 from audit_log import log_audit_event
 
 # Build the database schema and apply small compatibility migrations before routes start.
@@ -105,7 +104,6 @@ app.include_router(activity.router)
 app.include_router(reports.router)
 app.include_router(assignments.router)
 app.include_router(notifications.router)
-app.include_router(pert.router)
 app.include_router(rag.router)
 
 
@@ -264,6 +262,27 @@ def get_all_employees(db: Session = Depends(get_db)):
     ]
 
 
+_CANONICAL_ACTIVITY_STATUSES = {
+    "COMPLETED": "COMPLETED",
+    "DONE": "COMPLETED",
+    "VERIFIED": "COMPLETED",
+    "IN PROGRESS": "IN_PROGRESS",
+    "IN_PROGRESS": "IN_PROGRESS",
+    "INPROGRESS": "IN_PROGRESS",
+    "ACTIVE": "IN_PROGRESS",
+    "RUNNING": "IN_PROGRESS",
+    "STARTED": "IN_PROGRESS",
+    "SCHEDULED": "SCHEDULED",
+    "PENDING": "SCHEDULED",
+}
+
+
+def _canonical_activity_status(raw_status: object) -> str:
+    """Map stored activity statuses to the canonical API tokens used by the UI."""
+    token = str(raw_status or "").strip().upper().replace("-", "_")
+    return _CANONICAL_ACTIVITY_STATUSES.get(token, token or "SCHEDULED")
+
+
 def _build_live_tasks_list(db: Session, filter_emp_id: Optional[int] = None):
     """Build live task responses with ordered steps, assignees, and PERT data."""
     task_query = db.query(TaskModel)
@@ -388,7 +407,7 @@ def _build_live_tasks_list(db: Session, filter_emp_id: Optional[int] = None):
                         if task_uses_dependency_rows
                         else ("None" if step_index == 0 else (step.Dependencies if (step.Dependencies and step.Dependencies != "None") else ""))
                     ),
-                    "status": raw_status.upper(),
+                    "status": _canonical_activity_status(raw_status),
                     "assignee": primary_assignee,
                     "assignees": step_assignees,
                 }

@@ -1330,7 +1330,7 @@ svg {
   max-width: 100%;
   overflow-x: auto;
   padding: 8px;
-  background: #ffffff;
+  background: var(--bg-surface);
   border: 2px solid var(--border-strong);
   border-radius: 10px;
 }
@@ -1355,6 +1355,43 @@ svg {
 
 .chart-scroll-wrapper > .pert-svg > rect:first-child {
   cursor: zoom-in;
+}
+
+/* PERT diagram chrome — themed via CSS variables so diagrams follow the app
+   theme. Node boxes keep fixed light fills because their labels are dark. */
+.pert-svg .pert-canvas-bg {
+  fill: var(--bg-surface);
+  stroke: var(--border-strong);
+}
+
+.pert-svg .pert-diagram-title,
+.pert-svg .pert-total-label {
+  fill: var(--text-primary);
+}
+
+.pert-svg .pert-terminal-box {
+  fill: var(--bg-surface-muted);
+  stroke: var(--text-primary);
+}
+
+.pert-svg .pert-terminal-label {
+  fill: var(--text-primary);
+}
+
+.pert-svg .pert-node-text {
+  fill: #0f172a;
+}
+
+.pert-svg .pert-legend-divider {
+  stroke: var(--border-color);
+}
+
+.pert-svg .pert-legend-text {
+  fill: var(--text-secondary);
+}
+
+.pert-svg .pert-empty-text {
+  fill: var(--text-muted);
 }
 
 dialog.native-modal-dialog.pert-zoom-dialog {

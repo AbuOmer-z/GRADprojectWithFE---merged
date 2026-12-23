@@ -5,6 +5,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from audit_log import log_audit_event
@@ -16,6 +17,7 @@ from database import (
     StepModel,
     TaskModel,
     get_acting_ceo,
+    get_current_employee,
     get_db,
     reset_id_sequence_to_max,
 )
@@ -90,8 +92,29 @@ def _is_employee_assigned_to_task(db: Session, emp_id: int, numeric_task_id: int
 
 
 @router.get("/ledger")
-def get_report_ledger(db: Session = Depends(get_db)):
-    """Return report records with task, step, and author labels for the report ledger."""
+def get_report_ledger(
+    employee: EmployeeModel = Depends(get_current_employee),
+    db: Session = Depends(get_db),
+):
+    """Return the signed-in employee's report ledger records.
+
+    Scoping is enforced server-side: the ledger contains reports authored by
+    the employee plus reports on tasks the employee is assigned to.
+    """
+    assigned_task_ids = [
+        task_id
+        for (task_id,) in (
+            db.query(ActivityModel.Task_Id)
+            .join(AssignmentModel, AssignmentModel.Activity_Id == ActivityModel.Activity_Id)
+            .filter(AssignmentModel.Employee_Id == employee.EMP_ID)
+            .distinct()
+            .all()
+        )
+    ]
+    scope_filter = ReportModel.EMP_ID == employee.EMP_ID
+    if assigned_task_ids:
+        scope_filter = or_(scope_filter, ActivityModel.Task_Id.in_(assigned_task_ids))
+
     rows = (
         db.query(
             ReportModel,
@@ -105,6 +128,7 @@ def get_report_ledger(db: Session = Depends(get_db)):
         .outerjoin(StepModel, StepModel.STEP_ID == ActivityModel.Step_Id)
         .outerjoin(TaskModel, TaskModel.Task_Id == ActivityModel.Task_Id)
         .outerjoin(EmployeeModel, EmployeeModel.EMP_ID == ReportModel.EMP_ID)
+        .filter(scope_filter)
         .order_by(ReportModel.Reports_Id.desc())
         .all()
     )
@@ -126,9 +150,10 @@ def get_report_ledger(db: Session = Depends(get_db)):
     for report, task_id, task_name, emp_name, step_db_id, step_name in rows:
         rtype = report.Report_Type or "Comment"
         created = report.Creation_Date
+        # Send ISO 8601 timestamps; the browser formats dates for display.
         date_str = (
-            created.strftime("%d/%m/%Y %H:%M")
-            if hasattr(created, "strftime")
+            created.isoformat()
+            if hasattr(created, "isoformat")
             else str(created or "")
         )
         step_code = step_code_by_id.get(step_db_id)
@@ -239,7 +264,7 @@ def create_report_ledger_entry(payload: ReportLedgerSubmitRequest, db: Session =
             "author_id": emp_obj.EMP_ID,
             "author_name": emp_obj.EMP_Name,
             "content": content_clean,
-            "date": now_utc.strftime("%d/%m/%Y %H:%M"),
+            "date": now_utc.isoformat(),
             "status": "VERIFIED" if rtype_clean == "Completion Sign-Off" else "SUBMITTED",
         }
     except Exception as error:
@@ -248,8 +273,12 @@ def create_report_ledger_entry(payload: ReportLedgerSubmitRequest, db: Session =
 
 
 @router.delete("/ledger/{report_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_report_ledger_entry(report_id: int, db: Session = Depends(get_db)):
-    """Delete one report record by its database identifier."""
+def delete_report_ledger_entry(
+    report_id: int,
+    ceo: EmployeeModel = Depends(get_acting_ceo),
+    db: Session = Depends(get_db),
+):
+    """Delete one report record by its database identifier after CEO authorization."""
     report = db.query(ReportModel).filter(ReportModel.Reports_Id == report_id).first()
     if not report:
         raise HTTPException(status_code=404, detail=f"Report #{report_id} not found.")

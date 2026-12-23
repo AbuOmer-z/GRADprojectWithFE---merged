@@ -698,6 +698,33 @@ def get_acting_ceo(
     return ceo
 
 
+def get_current_employee(
+    x_employee_id: Optional[int] = Header(default=None, alias="X-Employee-Id"),
+    db: Session = Depends(get_db),
+) -> EmployeeModel:
+    """Resolve the signed-in employee from the X-Employee-Id header.
+
+    Unlike ``get_acting_ceo`` this dependency never falls back to another
+    account: requests without a valid employee header are rejected.
+    """
+    if x_employee_id is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Please sign in again.",
+        )
+    employee = (
+        db.query(EmployeeModel)
+        .filter(EmployeeModel.EMP_ID == x_employee_id)
+        .first()
+    )
+    if not employee:
+        raise HTTPException(
+            status_code=401,
+            detail="Employee not found. Please sign in again.",
+        )
+    return employee
+
+
 def _inspect_table(db: Session, logical_name: str) -> dict:
     """Return a quoted table name and lowercase-to-actual column-name mapping."""
     actual_table = db.execute(

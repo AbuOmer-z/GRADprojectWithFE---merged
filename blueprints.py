@@ -13,8 +13,8 @@ from database import get_db, get_acting_ceo
 # Imports get_db and get_acting_ceo from the database module.
 from database import EmployeeModel, TaskModel, StepModel, reset_id_sequence_to_max, sync_step_dependency_rows
 # Imports EmployeeModel, TaskModel, StepModel from the database module.
-from sequential_generator import compute_pert_network
-# Imports compute_pert_network from the sequential_generator module.
+from pert import compute_pert_network
+# Imports compute_pert_network from the pert module.
 from audit_log import log_audit_event
 # Imports log_audit_event from the audit_log module.
 

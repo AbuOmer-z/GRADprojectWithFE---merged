@@ -17,8 +17,8 @@ from database import EmployeeModel, TaskModel, StepModel, ActivityModel, Assignm
 # Imports EmployeeModel, TaskModel, StepModel, ActivityModel, AssignmentModel from the database module.
 from notifications import create_task_assignment_notifications
 # Imports create_task_assignment_notifications from the notifications module.
-from sequential_generator import compute_pert_network
-# Imports compute_pert_network from the sequential_generator module.
+from pert import compute_pert_network
+# Imports compute_pert_network from the pert module.
 from audit_log import log_audit_event
 # Imports log_audit_event from the audit_log module.
 

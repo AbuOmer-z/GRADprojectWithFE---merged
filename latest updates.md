@@ -1,5 +1,13 @@
 # Latest Updates
 
+## Layering Cleanup: Server-Side Data, Client-Side Rendering
+
+- **Report ledger authorization moved server-side.** New `get_current_employee` dependency in `database.py` resolves the signed-in employee from `X-Employee-Id` and rejects anonymous requests (no fallback account). `GET /reports/ledger` now scopes rows to reports the employee authored plus reports on tasks they are assigned to, and `DELETE /reports/ledger/{report_id}` requires CEO authorization via `get_acting_ceo`. `frontend/script.js` no longer filters the ledger client-side (`getReportsForAssignedTasks` removed).
+- **PERT rendering moved to the browser.** `pert.py` no longer builds SVG markup — `compute_pert_network` returns structured `nodes`, `edges`, `critical_path`, and `project_duration_days` only. `frontend/script.js` now renders the precedence diagram from that data (including skip-edge channel routing and the `data-step-*` attributes consumed by the zoom/dependency dialogs). Diagram chrome (canvas, title, Start/Finish boxes, legend) uses themed CSS classes (`.pert-canvas-bg`, `.pert-node-text`, `.pert-terminal-box`, …) so diagrams follow light/dark mode; `.chart-scroll-wrapper` no longer hardcodes a white background.
+- **Canonical status tokens.** `main.py` serializes step statuses through `_canonical_activity_status` as `COMPLETED` / `IN_PROGRESS` / `SCHEDULED` (mapping stored `Completed`, `Done`, `In Progress`, `Pending`, …) instead of raw DB casing; the frontend's `"IN PROGRESS"` string shims were removed.
+- **ISO dates everywhere.** The report ledger returns ISO 8601 timestamps; `frontend/script.js` formats them for display and CSV export via the new `formatReportDateTime` helper.
+- **Dead code removed.** The unregistered legacy module `frontend_api.py` was deleted, along with `script.js` compatibility fallbacks for its response shapes (`EMP_ID`, `Job_Title`, `blueprint_id`, `duration`, `step.name`). The `sequential_generator.py` consolidation was completed: `main.py`, `activity.py`, and `blueprints.py` import `compute_pert_network` from `pert`, and the obsolete `pert.router` include was dropped from `main.py` (the `/pert/{task_id}` route remains).
+
 ## Step Dependencies Loaded From the Database
 
 - The normalized **`Step_Dependency`** table (`Step_Id`, `Depends_On_Step_Id`, composite primary key, no-self-dependency check, and CASCADE foreign keys to `Step`) is defined in `db.sql`, but `database.py` had no ORM model for it, so `pert.py` and `frontend_api.py` could not import `StepDependencyModel` and the live features only read the legacy `Step.Dependencies` text column.

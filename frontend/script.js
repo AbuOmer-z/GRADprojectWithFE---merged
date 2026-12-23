@@ -706,14 +706,7 @@
       lastRenderedTaskDate = currentDate;
 
       const nextEmployees = Array.isArray(employees)
-        ? employees.map((employee) => ({
-            ...employee,
-            emp_id: Number(employee.emp_id ?? employee.EMP_ID),
-            name: employee.name ?? employee.EMP_Name ?? "Employee",
-            email: employee.email ?? employee.EMP_Email ?? "",
-            role: employee.role ?? employee.Job_Title ?? "Employee",
-            create_task: Boolean(employee.create_task),
-          }))
+        ? employees.map((employee) => ({ ...employee, emp_id: Number(employee.emp_id) }))
         : [];
       const nextBlueprints = Array.isArray(blueprints) ? blueprints : [];
       const nextTasks = Array.isArray(tasks) ? tasks : [];
@@ -810,8 +803,482 @@
       .join("");
   }
 
+  /* ========================================================================
+     PERT DIAGRAM RENDERER — builds the precedence diagram SVG in the browser
+     from the structured nodes/edges the API returns (no server-side markup).
+     ======================================================================== */
+  const PERT_STEP_PALETTE = [
+    "#0057B8", "#17823B", "#8B4513", "#D62828", "#7B2CBF",
+    "#C24A00", "#007C91", "#A51C74", "#8A6D00",
+  ];
+  // Connector line widths in the PERT diagram; critical-path lines are 2x thicker.
+  const PERT_LINE_WIDTH = 1.8;
+  const PERT_CRITICAL_LINE_WIDTH = PERT_LINE_WIDTH * 2;
+
+  /**
+   * Normalize any stored status into the diagram's three display buckets.
+   * @param {*} rawStatus
+   * @returns {string}
+   */
+  function normalizePertStatus(rawStatus) {
+    const status = String(rawStatus || "Pending").trim().toLowerCase().replace(/_/g, " ");
+    if (["completed", "complete", "done", "verified"].includes(status)) return "completed";
+    if (["in progress", "inprogress", "active", "running", "started"].includes(status)) return "in progress";
+    return "pending";
+  }
+
+  /**
+   * Wrap a step label to fit a node box, truncating excess text with an ellipsis.
+   * @param {string} value
+   * @param {number} maxChars
+   * @param {number} maxLines
+   * @returns {string[]}
+   */
+  function wrapPertLabel(value, maxChars = 20, maxLines = 2) {
+    const words = String(value || "").split(/\s+/).filter(Boolean);
+    const lines = [];
+    let current = "";
+    words.forEach((word) => {
+      const candidate = current ? `${current} ${word}` : word;
+      if (current && candidate.length > maxChars) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = candidate;
+      }
+    });
+    if (current) lines.push(current);
+    if (lines.length > maxLines) {
+      lines.length = maxLines;
+      lines[lines.length - 1] = `${lines[lines.length - 1].slice(0, maxChars - 3).trimEnd()}...`;
+    } else {
+      lines.forEach((line, index) => {
+        if (line.length > maxChars) lines[index] = `${line.slice(0, maxChars - 3).trimEnd()}...`;
+      });
+    }
+    return lines;
+  }
+
+  function buildEmptyPertSvg() {
+    return (
+      '<svg viewBox="0 0 540 120" class="pert-svg" xmlns="http://www.w3.org/2000/svg">' +
+      '<rect class="pert-canvas-bg" x="0.5" y="0.5" width="539" height="119" rx="8" stroke-width="1"/>' +
+      '<text class="pert-empty-text" x="270" y="64" font-size="12" text-anchor="middle">No steps defined for this workflow</text>' +
+      "</svg>"
+    );
+  }
+
+  /**
+   * Render a task's PERT precedence diagram (AON) as an SVG string.
+   * @param {Object} pert structured PERT payload from the API
+   * @returns {string}
+   */
   function buildPertSvg(pert) {
-    return pert?.svg || "";
+    const nodes = Array.isArray(pert?.nodes) ? pert.nodes : [];
+    const edges = Array.isArray(pert?.edges) ? pert.edges : [];
+    if (!nodes.length) return buildEmptyPertSvg();
+
+    const nodeByCode = new Map(nodes.map((node) => [node.step_id, node]));
+    const levelOf = (code) => nodeByCode.get(code)?.level ?? 0;
+    const edgeKey = (edge) => `${edge.from}->${edge.to}`;
+    const f1 = (value) => Number(value).toFixed(1);
+
+    const predecessorsByCode = new Map();
+    const successorsByCode = new Map();
+    edges.forEach((edge) => {
+      if (!predecessorsByCode.has(edge.to)) predecessorsByCode.set(edge.to, []);
+      predecessorsByCode.get(edge.to).push(edge.from);
+      if (!successorsByCode.has(edge.from)) successorsByCode.set(edge.from, []);
+      successorsByCode.get(edge.from).push(edge.to);
+    });
+
+    const stepColors = new Map(
+      nodes.map((node, index) => [
+        node.step_id,
+        index < PERT_STEP_PALETTE.length
+          ? PERT_STEP_PALETTE[index]
+          : `hsl(${(((index - PERT_STEP_PALETTE.length) * 137.508) % 360).toFixed(1)}, 72%, 38%)`,
+      ])
+    );
+
+    const levels = new Map();
+    nodes.forEach((node) => {
+      const level = node.level ?? 0;
+      if (!levels.has(level)) levels.set(level, []);
+      levels.get(level).push(node);
+    });
+    const maxLevel = levels.size ? Math.max(...levels.keys()) : 0;
+    const boxW = 168;
+    const boxH = 78;
+    const row1H = 24;
+    const row2H = 30;
+    const row3H = 24;
+    const colW = boxW / 3;
+    const termW = 74;
+    const termH = 38;
+    const rowGap = 52;
+    const marginX = 32;
+    const legendH = 62;
+    const laneStep = 18;
+
+    // Separate adjacent-level edges from multi-level "skip" edges.
+    const skipEdges = edges.filter((edge) => levelOf(edge.to) > levelOf(edge.from) + 1);
+    skipEdges.sort(
+      (a, b) =>
+        levelOf(a.from) - levelOf(a.to) - (levelOf(b.from) - levelOf(b.to)) ||
+        levelOf(a.from) - levelOf(b.from) ||
+        levelOf(a.to) - levelOf(b.to)
+    );
+    const skipRoutes = new Map();
+    const channelCounts = { top: 0, bottom: 0 };
+    skipEdges.forEach((edge, idx) => {
+      const side = idx % 2 === 0 ? "top" : "bottom";
+      skipRoutes.set(edgeKey(edge), { side, lane: channelCounts[side] });
+      channelCounts[side] += 1;
+    });
+    // Reverse lane indices so 0 is closest to boxes and highest index is outermost.
+    skipEdges.forEach((edge) => {
+      const key = edgeKey(edge);
+      const route = skipRoutes.get(key);
+      skipRoutes.set(key, { side: route.side, lane: channelCounts[route.side] - 1 - route.lane });
+    });
+
+    const colGap = Math.max(92, 52 + Math.max(skipEdges.length, 2) * 16);
+    const maxRows = Math.max(1, ...[...levels.values()].map((group) => group.length));
+    const contentH = maxRows * boxH + (maxRows - 1) * rowGap;
+    const topChannelsH = channelCounts.top * laneStep + (channelCounts.top ? 20 : 0);
+    const bottomChannelsH = channelCounts.bottom * laneStep + (channelCounts.bottom ? 20 : 0);
+    const marginTop = 42 + topChannelsH;
+    const centerY = marginTop + contentH / 2;
+
+    const startX = marginX;
+    const levelX = new Map();
+    let curX = startX + termW + colGap;
+    for (let lvl = 0; lvl <= maxLevel; lvl += 1) {
+      levelX.set(lvl, curX);
+      curX += boxW + colGap;
+    }
+    const finishX = curX;
+    const width = finishX + termW + marginX;
+    const height = marginTop + contentH + bottomChannelsH + 28 + legendH;
+    const svgW = Math.round(width);
+    const svgH = Math.round(height);
+
+    const coords = new Map();
+    for (let lvl = 0; lvl <= maxLevel; lvl += 1) {
+      const group = levels.get(lvl) || [];
+      const groupH = group.length * boxH + (group.length - 1) * rowGap;
+      const startY = centerY - groupH / 2;
+      group.forEach((node, idx) => {
+        coords.set(node.step_id, { x: levelX.get(lvl), y: startY + idx * (boxH + rowGap) });
+      });
+    }
+    const outgoingByNode = new Map();
+    const incomingByNode = new Map();
+    edges.forEach((edge) => {
+      if (!outgoingByNode.has(edge.from)) outgoingByNode.set(edge.from, []);
+      outgoingByNode.get(edge.from).push(edge);
+      if (!incomingByNode.has(edge.to)) incomingByNode.set(edge.to, []);
+      incomingByNode.get(edge.to).push(edge);
+    });
+
+    // Skip edges reserve outer channels; other edges sort by neighbor position.
+    const portSortKey = (edge, isOutgoing) => {
+      const key = edgeKey(edge);
+      if (skipRoutes.has(key)) {
+        const route = skipRoutes.get(key);
+        return route.side === "top" ? [0, -route.lane] : [2, route.lane];
+      }
+      const neighbor = isOutgoing ? edge.to : edge.from;
+      return [1, coords.get(neighbor).y];
+    };
+    const comparePortKeys = (keyA, keyB) => keyA[0] - keyB[0] || keyA[1] - keyB[1];
+
+    const outPorts = new Map();
+    const inPorts = new Map();
+    const assignPorts = (groups, portMap, isOutgoing) => {
+      groups.forEach((group, sid) => {
+        group.sort((a, b) => comparePortKeys(portSortKey(a, isOutgoing), portSortKey(b, isOutgoing)));
+        const ny = coords.get(sid).y;
+        const count = group.length;
+        const pad = 14;
+        const usableH = boxH - 2 * pad;
+        group.forEach((edge, i) => {
+          portMap.set(
+            edgeKey(edge),
+            count === 1 ? ny + boxH / 2 : ny + pad + (usableH * i) / (count - 1)
+          );
+        });
+      });
+    };
+    assignPorts(outgoingByNode, outPorts, true);
+    assignPorts(incomingByNode, inPorts, false);
+
+    // Distribute vertical connector lanes inside each column gap.
+    const outLaneX = new Map();
+    const inLaneX = new Map();
+    for (let lvl = 0; lvl < maxLevel; lvl += 1) {
+      const gapLeft = levelX.get(lvl) + boxW + 14;
+      const gapRight = levelX.get(lvl + 1) - 18;
+      const span = Math.max(16, gapRight - gapLeft);
+
+      const leavingSkips = skipEdges
+        .filter((edge) => levelOf(edge.from) === lvl)
+        .sort((a, b) => {
+          const laneA = skipRoutes.get(edgeKey(a)).lane;
+          const laneB = skipRoutes.get(edgeKey(b)).lane;
+          return laneB - laneA || a.from.localeCompare(b.from);
+        });
+      const arrivingSkips = skipEdges
+        .filter((edge) => levelOf(edge.to) === lvl + 1)
+        .sort((a, b) => {
+          const laneA = skipRoutes.get(edgeKey(a)).lane;
+          const laneB = skipRoutes.get(edgeKey(b)).lane;
+          return laneA - laneB || a.from.localeCompare(b.from);
+        });
+      const directKeys = edges
+        .filter(
+          (edge) =>
+            !skipRoutes.has(edgeKey(edge)) &&
+            levelOf(edge.from) === lvl &&
+            levelOf(edge.to) === lvl + 1
+        )
+        .sort((a, b) => outPorts.get(edgeKey(a)) - outPorts.get(edgeKey(b)));
+
+      const totalLanes = leavingSkips.length + directKeys.length + arrivingSkips.length;
+      if (totalLanes === 0) continue;
+      const laneXStep = span / (totalLanes + 1);
+      let lanePos = 1;
+      leavingSkips.forEach((edge) => {
+        outLaneX.set(edgeKey(edge), gapLeft + laneXStep * lanePos);
+        lanePos += 1;
+      });
+      directKeys.forEach((edge) => {
+        outLaneX.set(edgeKey(edge), gapLeft + laneXStep * lanePos);
+        lanePos += 1;
+      });
+      arrivingSkips.forEach((edge) => {
+        inLaneX.set(edgeKey(edge), gapLeft + laneXStep * lanePos);
+        lanePos += 1;
+      });
+    }
+    const statusFillColors = {
+      completed: "#dcfce7",
+      "in progress": "#dbeafe",
+      pending: "#ffffff",
+    };
+    const statusSwatchColors = {
+      completed: "#166534",
+      "in progress": "#1d4ed8",
+      pending: "#475569",
+    };
+    const drawArrowHead = (xTip, yTip, color, titleText = "") => {
+      const titleEl = titleText ? `<title>${escapeHtml(titleText)}</title>` : "";
+      return (
+        `<path d="M ${f1(xTip - 8)} ${f1(yTip - 4.5)} L ${f1(xTip)} ${f1(yTip)} ` +
+        `L ${f1(xTip - 8)} ${f1(yTip + 4.5)} Z" fill="${color}">${titleEl}</path>`
+      );
+    };
+
+    const cpLabel = (pert.critical_path || []).join(" → ") || "N/A";
+    const parts = [
+      `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" class="pert-svg" role="img" ` +
+        `aria-label="Precedence diagram. Critical path: ${escapeHtml(cpLabel)}. Total duration: ${pert.project_duration_days ?? 0} days." xmlns="http://www.w3.org/2000/svg">`,
+      `<rect class="pert-canvas-bg" x="0.5" y="0.5" width="${svgW - 1}" height="${svgH - 1}" rx="8" stroke-width="1"/>`,
+      `<text class="pert-diagram-title" x="${f1(width / 2)}" y="24" font-size="14" font-weight="700" text-anchor="middle">Precedence Diagram (PERT)</text>`,
+    ];
+
+    // 1. Start -> root nodes
+    const startYTop = centerY - termH / 2;
+    const finishYTop = centerY - termH / 2;
+    const roots = nodes.filter((node) => !(predecessorsByCode.get(node.step_id) || []).length);
+    roots.sort((a, b) => coords.get(a.step_id).y - coords.get(b.step_id).y);
+    roots.forEach((node, i) => {
+      const sid = node.step_id;
+      const nodePos = coords.get(sid);
+      const sy = roots.length === 1 ? centerY : startYTop + 8 + ((termH - 16) * i) / (roots.length - 1);
+      const ty = nodePos.y + boxH / 2;
+      const rootLaneX = startX + termW + ((colGap - 12) * (i + 1)) / (roots.length + 1);
+      const color = stepColors.get(sid);
+      const sw = (node.is_critical ? PERT_CRITICAL_LINE_WIDTH : PERT_LINE_WIDTH).toFixed(1);
+      const titleText = `Start → ${node.step_name}`;
+      const pathD = `M ${f1(startX + termW)} ${f1(sy)} H ${f1(rootLaneX)} V ${f1(ty)} H ${f1(nodePos.x - 8)}`;
+      parts.push(
+        `<g><title>${escapeHtml(titleText)}</title>` +
+          `<path d="${pathD}" fill="none" stroke="${color}" stroke-width="${sw}"/>` +
+          drawArrowHead(nodePos.x, ty, color, titleText) +
+          "</g>"
+      );
+    });
+
+    // 2. Activity -> activity edges (adjacent & bypass)
+    edges.forEach((edge) => {
+      const key = edgeKey(edge);
+      const sx = coords.get(edge.from).x + boxW;
+      const sy = outPorts.get(key);
+      const dx = coords.get(edge.to).x;
+      const dy = inPorts.get(key);
+      const srcNode = nodeByCode.get(edge.from);
+      const dstNode = nodeByCode.get(edge.to);
+      const isCrit = srcNode.is_critical && dstNode.is_critical;
+      const color = stepColors.get(edge.from);
+      const sw = (isCrit ? PERT_CRITICAL_LINE_WIDTH : PERT_LINE_WIDTH).toFixed(1);
+      const titleText = `${srcNode.step_name} → ${dstNode.step_name}`;
+
+      let pathD;
+      if (skipRoutes.has(key)) {
+        const route = skipRoutes.get(key);
+        const channelY =
+          route.side === "top"
+            ? marginTop - 16 - route.lane * laneStep
+            : marginTop + contentH + 16 + route.lane * laneStep;
+        pathD =
+          `M ${f1(sx)} ${f1(sy)} H ${f1(outLaneX.get(key))} V ${f1(channelY)} ` +
+          `H ${f1(inLaneX.get(key))} V ${f1(dy)} H ${f1(dx - 8)}`;
+      } else {
+        const laneX = outLaneX.get(key);
+        pathD =
+          Math.abs(sy - dy) < 1
+            ? `M ${f1(sx)} ${f1(sy)} H ${f1(dx - 8)}`
+            : `M ${f1(sx)} ${f1(sy)} H ${f1(laneX)} V ${f1(dy)} H ${f1(dx - 8)}`;
+      }
+      parts.push(
+        `<g><title>${escapeHtml(titleText)}</title>` +
+          `<path d="${pathD}" fill="none" stroke="${color}" stroke-width="${sw}"/>` +
+          drawArrowHead(dx, dy, color, titleText) +
+          "</g>"
+      );
+    });
+
+    // 3. Leaf nodes -> Finish
+    const leaves = nodes.filter((node) => !(successorsByCode.get(node.step_id) || []).length);
+    leaves.sort((a, b) => coords.get(a.step_id).y - coords.get(b.step_id).y);
+    leaves.forEach((node, i) => {
+      const sid = node.step_id;
+      const nodePos = coords.get(sid);
+      const sy = nodePos.y + boxH / 2;
+      const ty = leaves.length === 1 ? centerY : finishYTop + 8 + ((termH - 16) * i) / (leaves.length - 1);
+      const leafLaneX = nodePos.x + boxW + ((finishX - (nodePos.x + boxW) - 12) * (i + 1)) / (leaves.length + 1);
+      const color = stepColors.get(sid);
+      const sw = (node.is_critical ? PERT_CRITICAL_LINE_WIDTH : PERT_LINE_WIDTH).toFixed(1);
+      const titleText = `${node.step_name} → Finish`;
+      const pathD = `M ${f1(nodePos.x + boxW)} ${f1(sy)} H ${f1(leafLaneX)} V ${f1(ty)} H ${f1(finishX - 8)}`;
+      parts.push(
+        `<g><title>${escapeHtml(titleText)}</title>` +
+          `<path d="${pathD}" fill="none" stroke="${color}" stroke-width="${sw}"/>` +
+          drawArrowHead(finishX, ty, color, titleText) +
+          "</g>"
+      );
+    });
+    // 4. Start and Finish boxes
+    [["Start", startX, startYTop], ["Finish", finishX, finishYTop]].forEach(([label, tx, ty]) => {
+      parts.push(
+        `<rect class="pert-terminal-box" x="${f1(tx)}" y="${f1(ty)}" width="${termW}" height="${termH}" rx="4" stroke-width="1.8"/>` +
+          `<text class="pert-terminal-label" x="${f1(tx + termW / 2)}" y="${f1(ty + termH / 2 + 4)}" font-size="12" font-weight="700" text-anchor="middle">${label}</text>`
+      );
+    });
+
+    // 5. 3-row Activity-on-Node boxes
+    nodes.forEach((node) => {
+      const sid = node.step_id;
+      const nodePos = coords.get(sid);
+      const statusKey = normalizePertStatus(node.status);
+      const fill = statusFillColors[statusKey];
+      const stroke = stepColors.get(sid);
+      const strokeW = node.is_critical ? "3" : "2";
+
+      const depLabels = (predecessorsByCode.get(sid) || []).map(
+        (predCode) => `${predCode}: ${nodeByCode.get(predCode).step_name}`
+      );
+      const depText = escapeHtml(JSON.stringify(depLabels));
+      const nameLines = wrapPertLabel(node.step_name, 22, 2);
+
+      parts.push(
+        `<g class="pert-step-node" role="button" tabindex="0" data-step-id="${escapeHtml(sid)}" ` +
+          `data-step-name="${escapeHtml(node.step_name)}" data-step-dependencies="${depText}" ` +
+          `data-step-status="${escapeHtml(statusKey)}" aria-label="${escapeHtml(sid)}: ${escapeHtml(node.step_name)}">` +
+          `<title>${escapeHtml(node.step_name)} (${escapeHtml(sid)}) | ES: ${node.es}, EF: ${node.ef}, ` +
+          `LS: ${node.ls}, LF: ${node.lf}, D: ${node.duration}, Slack: ${node.slack}, ` +
+          `Planned: ${node.planned_duration ?? node.duration}, ` +
+          `Actual: ${node.actual_duration ?? "—"}</title>`
+      );
+      parts.push(
+        `<rect class="pert-node-box" x="${f1(nodePos.x)}" y="${f1(nodePos.y)}" width="${boxW}" height="${boxH}" fill="${fill}" stroke="${stroke}" stroke-width="${strokeW}"/>`
+      );
+
+      const yR1 = nodePos.y + row1H;
+      const yR2 = yR1 + row2H;
+      const xC1 = nodePos.x + colW;
+      const xC2 = nodePos.x + colW * 2;
+      parts.push(
+        `<line x1="${f1(nodePos.x)}" y1="${f1(yR1)}" x2="${f1(nodePos.x + boxW)}" y2="${f1(yR1)}" stroke="${stroke}" stroke-width="1"/>` +
+          `<line x1="${f1(nodePos.x)}" y1="${f1(yR2)}" x2="${f1(nodePos.x + boxW)}" y2="${f1(yR2)}" stroke="${stroke}" stroke-width="1"/>` +
+          `<line x1="${f1(xC1)}" y1="${f1(nodePos.y)}" x2="${f1(xC1)}" y2="${f1(yR1)}" stroke="${stroke}" stroke-width="1"/>` +
+          `<line x1="${f1(xC2)}" y1="${f1(nodePos.y)}" x2="${f1(xC2)}" y2="${f1(yR1)}" stroke="${stroke}" stroke-width="1"/>` +
+          `<line x1="${f1(xC1)}" y1="${f1(yR2)}" x2="${f1(xC1)}" y2="${f1(nodePos.y + boxH)}" stroke="${stroke}" stroke-width="1"/>` +
+          `<line x1="${f1(xC2)}" y1="${f1(yR2)}" x2="${f1(xC2)}" y2="${f1(nodePos.y + boxH)}" stroke="${stroke}" stroke-width="1"/>`
+      );
+
+      const r1TextY = nodePos.y + row1H / 2 + 3.5;
+      parts.push(
+        `<text class="pert-node-text" x="${f1(nodePos.x + colW * 0.5)}" y="${f1(r1TextY)}" font-size="10" font-weight="600" text-anchor="middle">${node.es}</text>` +
+          `<text x="${f1(nodePos.x + colW * 1.5)}" y="${f1(r1TextY)}" fill="${stroke}" font-size="10" font-weight="700" text-anchor="middle">${escapeHtml(sid)}</text>` +
+          `<text class="pert-node-text" x="${f1(nodePos.x + colW * 2.5)}" y="${f1(r1TextY)}" font-size="10" font-weight="600" text-anchor="middle">${node.ef}</text>`
+      );
+
+      const lineH = 11;
+      const nameY0 = yR1 + row2H / 2 - ((nameLines.length - 1) * lineH) / 2 + 3.5;
+      parts.push(
+        `<text class="pert-node-text" x="${f1(nodePos.x + boxW / 2)}" y="${f1(nameY0)}" font-size="10.5" font-weight="700" text-anchor="middle">`
+      );
+      nameLines.forEach((line, i) => {
+        parts.push(
+          i
+            ? `<tspan x="${f1(nodePos.x + boxW / 2)}" dy="${lineH}">${escapeHtml(line)}</tspan>`
+            : `<tspan>${escapeHtml(line)}</tspan>`
+        );
+      });
+      parts.push("</text>");
+      const r3TextY = yR2 + row3H / 2 + 3.5;
+      // Show "actual (planned)" in the duration cell once real days differ.
+      const actualDuration = node.actual_duration;
+      const plannedDuration = node.planned_duration ?? node.duration;
+      const durationLabel =
+        actualDuration != null && actualDuration !== plannedDuration
+          ? `${actualDuration} (${plannedDuration})`
+          : String(node.duration);
+      parts.push(
+        `<text class="pert-node-text" x="${f1(nodePos.x + colW * 0.5)}" y="${f1(r3TextY)}" font-size="10" font-weight="600" text-anchor="middle">${node.ls}</text>` +
+          `<text class="pert-node-text" x="${f1(nodePos.x + colW * 1.5)}" y="${f1(r3TextY)}" font-size="10" font-weight="700" text-anchor="middle">${escapeHtml(durationLabel)}</text>` +
+          `<text class="pert-node-text" x="${f1(nodePos.x + colW * 2.5)}" y="${f1(r3TextY)}" font-size="10" font-weight="600" text-anchor="middle">${node.lf}</text>`
+      );
+      parts.push("</g>");
+    });
+
+    // 6. Legend
+    const legY1 = height - 38;
+    const legY2 = height - 16;
+    parts.push(
+      `<line class="pert-legend-divider" x1="20" y1="${f1(height - legendH + 6)}" x2="${f1(width - 20)}" y2="${f1(height - legendH + 6)}" stroke-width="1"/>` +
+        `<text class="pert-legend-text" x="24" y="${f1(legY1)}" font-size="10" font-weight="600">ES: Early Start   EF: Early Finish   LS: Latest Start   LF: Latest Finish   D: Days (actual (planned) when completed)   (Thicker border/arrow = Critical Path)</text>`
+    );
+    const legendItems = [
+      [statusSwatchColors.completed, "Completed"],
+      [statusSwatchColors["in progress"], "In progress"],
+      [statusSwatchColors.pending, "Pending"],
+    ];
+    let legendX = 24;
+    legendItems.forEach(([color, label]) => {
+      parts.push(
+        `<rect x="${legendX}" y="${f1(legY2 - 7)}" width="9" height="9" rx="2" fill="${color}"/>` +
+          `<text class="pert-legend-text" x="${legendX + 13}" y="${f1(legY2 + 1)}" font-size="10">${escapeHtml(label)}</text>`
+      );
+      legendX += label.length * 6 + 32;
+    });
+    parts.push(
+      `<text class="pert-total-label" x="${f1(width - 20)}" y="${f1(legY2 + 1)}" font-size="10" font-weight="700" text-anchor="end">Total duration: ${pert.project_duration_days ?? 0} days</text></svg>`
+    );
+    return parts.join("");
   }
 
   function formatDays(value) {
@@ -857,6 +1324,19 @@
   function formatTaskDate(dateString) {
     if (!dateString) return "";
     return new Date(`${dateString}T00:00:00`).toLocaleDateString("en-GB");
+  }
+
+  /**
+   * Format an ISO 8601 timestamp from the API as a local "DD/MM/YYYY HH:MM" label.
+   * @param {string} isoString
+   * @returns {string}
+   */
+  function formatReportDateTime(isoString) {
+    if (!isoString) return "";
+    const parsed = new Date(isoString);
+    if (Number.isNaN(parsed.getTime())) return String(isoString);
+    const pad = (value) => String(value).padStart(2, "0");
+    return `${pad(parsed.getDate())}/${pad(parsed.getMonth() + 1)}/${parsed.getFullYear()} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
   }
 
   function isTaskOverdue(task) {
@@ -950,7 +1430,7 @@
               (step) => `
             <li class="step-item">
               <span><strong>${step.step_id}:</strong> ${escapeHtml(step.step_name)} (${formatStepDurationLabel(step)})</span>
-              <span class="status-badge ${step.status === "COMPLETED" ? "completed" : step.status === "IN PROGRESS" ? "in-progress" : "pending"}">${step.status}</span>
+              <span class="status-badge ${step.status === "COMPLETED" ? "completed" : step.status === "IN_PROGRESS" ? "in-progress" : "pending"}">${step.status}</span>
             </li>`
             )
             .join("")}
@@ -1064,7 +1544,7 @@
     addBlueprintStepRowToContainer(
       container,
       step?.step_name || "",
-      step?.duration_days ?? step?.duration ?? 1,
+      step?.duration_days ?? 1,
       step?.dependency || "None",
       true
     );
@@ -1348,7 +1828,7 @@
             const stepStatusClass =
               stepStatus === "COMPLETED"
                 ? "completed"
-                : stepStatus === "IN PROGRESS"
+                : stepStatus === "IN_PROGRESS"
                   ? "in-progress"
                   : "pending";
             const assignees = Array.isArray(step.assignees) ? step.assignees : [];
@@ -1848,18 +2328,17 @@
   });
 
   function openBlueprintEditor(blueprint) {
-    const taskId = blueprint.task_id ?? blueprint.blueprint_id ?? blueprint.id;
-    getElementById("edit-bp-task-id").value = String(taskId ?? "");
-    getElementById("edit-bp-title-input").value = blueprint.task_name || blueprint.title || "";
+    getElementById("edit-bp-task-id").value = String(blueprint.task_id ?? "");
+    getElementById("edit-bp-title-input").value = blueprint.task_name || "";
     getElementById("edit-bp-description-input").value = blueprint.description || "";
     const container = getElementById("edit-bp-steps-container");
     container.innerHTML = "";
     (blueprint.steps || []).forEach((step, idx) => {
       addBlueprintStepRowToContainer(
         container,
-        step.step_name || step.name || "",
-        step.duration_days ?? step.duration ?? 1,
-        idx === 0 ? "None" : (step.dependency || step.dependencies || "None"),
+        step.step_name || "",
+        step.duration_days ?? 1,
+        idx === 0 ? "None" : step.dependency || "None",
         true
       );
     });
@@ -1937,12 +2416,12 @@
         (blueprint) => `
       <div class="step-item" style="justify-content:space-between;">
         <div>
-          <strong>${escapeHtml(blueprint.task_name || blueprint.title || "Blueprint")}</strong>
+          <strong>${escapeHtml(blueprint.task_name || "Blueprint")}</strong>
           <div class="card-meta">${(blueprint.steps || []).length} steps</div>
         </div>
         <div style="display:flex; gap:8px;">
-          <button type="button" class="btn-secondary btn-sm edit-bp-btn" data-bp-id="${escapeHtml(blueprint.task_id ?? blueprint.blueprint_id ?? blueprint.id)}">Edit</button>
-          <button type="button" class="btn-danger-outline delete-bp-btn" data-bp-id="${escapeHtml(blueprint.task_id ?? blueprint.blueprint_id ?? blueprint.id)}">Delete</button>
+          <button type="button" class="btn-secondary btn-sm edit-bp-btn" data-bp-id="${escapeHtml(blueprint.task_id)}">Edit</button>
+          <button type="button" class="btn-danger-outline delete-bp-btn" data-bp-id="${escapeHtml(blueprint.task_id)}">Delete</button>
         </div>
       </div>`
       )
@@ -1950,20 +2429,16 @@
 
     box.querySelectorAll(".edit-bp-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const blueprint = allBlueprints.find(
-          (item) => String(item.task_id ?? item.blueprint_id ?? item.id) === btn.dataset.bpId
-        );
+        const blueprint = allBlueprints.find((item) => String(item.task_id) === btn.dataset.bpId);
         if (blueprint) openBlueprintEditor(blueprint);
       });
     });
 
     box.querySelectorAll(".delete-bp-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const blueprint = allBlueprints.find(
-          (item) => String(item.task_id ?? item.blueprint_id ?? item.id) === btn.dataset.bpId
-        );
+        const blueprint = allBlueprints.find((item) => String(item.task_id) === btn.dataset.bpId);
         if (!blueprint) return;
-        const blueprintName = blueprint.task_name || blueprint.title || `Blueprint #${btn.dataset.bpId}`;
+        const blueprintName = blueprint.task_name || `Blueprint #${btn.dataset.bpId}`;
         const confirmed = await confirmDelete(
           `"${blueprintName}"`,
           "This permanently removes the blueprint and its steps. This action cannot be undone."
@@ -1990,14 +2465,7 @@
     if (allEmployees.length > 0) return allEmployees;
     const employees = await apiFetch("/employees");
     allEmployees = Array.isArray(employees)
-      ? employees.map((employee) => ({
-          ...employee,
-          emp_id: Number(employee.emp_id ?? employee.EMP_ID),
-          name: employee.name ?? employee.EMP_Name ?? "Employee",
-          email: employee.email ?? employee.EMP_Email ?? "",
-          role: employee.role ?? employee.Job_Title ?? "Employee",
-          create_task: Boolean(employee.create_task),
-        }))
+      ? employees.map((employee) => ({ ...employee, emp_id: Number(employee.emp_id) }))
       : [];
     return allEmployees;
   }
@@ -2011,8 +2479,8 @@
     }
     blueprintSelect.innerHTML = allBlueprints
       .map((blueprint) => {
-        const id = blueprint.task_id ?? blueprint.blueprint_id ?? blueprint.id;
-        const label = blueprint.task_name || blueprint.title || `Blueprint #${id}`;
+        const id = blueprint.task_id;
+        const label = blueprint.task_name || `Blueprint #${id}`;
         return `<option value="${id}">${escapeHtml(label)}</option>`;
       })
       .join("");
@@ -2028,9 +2496,7 @@
     const startDate = getElementById("modal-task-start-date").value;
     const finishDate = getElementById("modal-task-finish-date");
     const blueprintId = getElementById("modal-blueprint-select").value;
-    const blueprint = allBlueprints.find((item) =>
-      String(item.task_id ?? item.blueprint_id ?? item.id) === String(blueprintId)
-    );
+    const blueprint = allBlueprints.find((item) => String(item.task_id) === String(blueprintId));
     const duration = Number(blueprint?.project_duration_days);
     if (!startDate || !Number.isInteger(duration) || duration < 1) {
       finishDate.value = "";
@@ -2105,9 +2571,7 @@
 
   function populateModalStepAssignments(resetSelections = false) {
     const bpId = getElementById("modal-blueprint-select").value;
-    const blueprint = allBlueprints.find((item) =>
-      String(item.task_id ?? item.blueprint_id ?? item.id) === String(bpId)
-    );
+    const blueprint = allBlueprints.find((item) => String(item.task_id) === String(bpId));
     const list = getElementById("modal-step-assignments");
     const selectedByStepId = new Map();
     if (!resetSelections) {
@@ -2136,7 +2600,7 @@
           const selectedEmployeeIds = selectedByStepId.get(stepId) || [""];
           return `
             <div class="step-assign-row">
-              <span class="step-assign-label">Step ${index + 1}: ${escapeHtml(step.step_name || step.name || `Step ${index + 1}`)}</span>
+              <span class="step-assign-label">Step ${index + 1}: ${escapeHtml(step.step_name || `Step ${index + 1}`)}</span>
               <div class="step-assignee-controls assignee-select-group" data-assignee-scope="step" data-step-id="${escapeHtml(stepId)}">
                 <div class="assignee-select-list">
                   ${selectedEmployeeIds
@@ -2445,20 +2909,6 @@
     );
   }
 
-  /**
-   * Return only reports belonging to tasks visible to the signed-in employee.
-   * @returns {Array<Object>}
-   */
-  function getReportsForAssignedTasks() {
-    const taskIds = new Set(
-      getCurrentUserAssignedTasks().map((task) => String(task.db_task_id))
-    );
-    return allReports.filter((report) => {
-      const taskId = report.db_task_id ?? String(report.task_id || "").replace(/^TSK-/i, "");
-      return taskId != null && taskIds.has(String(taskId));
-    });
-  }
-
   function updateReportStepDisplay(taskDbId) {
     const stepDisplay = getElementById("report-step-display");
     const task = allTasks.find((t) => String(t.db_task_id) === String(taskDbId));
@@ -2558,7 +3008,8 @@
   function renderReportLedger() {
     const isCeo = Boolean(currentUser && (currentUser.create_task || currentUser.role === "CEO"));
     const list = getElementById("report-ledger-list");
-    const visibleReports = getReportsForAssignedTasks();
+    // The API already scopes the ledger to the signed-in employee.
+    const visibleReports = allReports;
     if (!visibleReports.length) {
       list.innerHTML = `<div class="card-meta">No reports found for your assigned tasks.</div>`;
       return;
@@ -2600,7 +3051,7 @@
             <td>${escapeHtml(r.report_type)}</td>
             <td>${escapeHtml(r.author_name)}</td>
             <td>${escapeHtml(r.content)}</td>
-            <td>${escapeHtml(r.date)}</td>
+            <td>${escapeHtml(formatReportDateTime(r.date))}</td>
             <td><span class="status-badge ${r.status === "VERIFIED" ? "completed" : "in-progress"}">${r.status}</span></td>
             ${
               isCeo
@@ -2672,13 +3123,13 @@
   }
 
   getElementById("export-reports-csv-btn").addEventListener("click", () => {
-    const visibleReports = getReportsForAssignedTasks();
+    const visibleReports = allReports;
     if (!visibleReports.length) return;
     const headers = ["Record ID", "Task ID", "Task Title", "Type", "Step", "Author", "Content", "Date", "Status"];
     const lines = [
       headers.join(","),
       ...visibleReports.map((report) =>
-        [report.record_id, report.task_id, report.task_title, report.report_type, report.step, report.author_name, report.content, report.date, report.status]
+        [report.record_id, report.task_id, report.task_title, report.report_type, report.step, report.author_name, report.content, formatReportDateTime(report.date), report.status]
           .map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`)
           .join(",")
       ),

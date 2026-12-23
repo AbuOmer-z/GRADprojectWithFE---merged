@@ -1,397 +1,333 @@
-"""Build task dependency networks and calculate PERT schedule analytics."""
+"""Calculate workflow critical paths and dependency networks for PERT schedule analytics."""
 
-import math
-# Imports the math module for ceiling-based day rounding.
-from collections import defaultdict, deque
-# Imports defaultdict, deque from the collections module.
-from typing import Any, Dict, List, Set, cast
-# Imports Any, Dict, List, Set, cast from the typing module.
-
-from fastapi import APIRouter, Depends, HTTPException
-# Imports APIRouter, Depends, HTTPException from the fastapi module.
-from sqlalchemy.orm import Session
-# Imports Session from the sqlalchemy.orm module.
-
-from database import (
-# Imports ( from the database module.
-    ActivityModel,
-    # Continues constructing the data structure or argument list.
-    StepDependencyModel,
-    # Continues constructing the data structure or argument list.
-    StepModel,
-    # Continues constructing the data structure or argument list.
-    TaskModel,
-    # Continues constructing the data structure or argument list.
-    get_db,
-    # Continues constructing the data structure or argument list.
-)
-# Closes the surrounding data structure or expression.
-
-router = APIRouter(prefix="/pert", tags=["PERT Network & Critical Path Analytics"])
+# ==============================================================================
+# PERT / PRECEDENCE DIAGRAM & CRITICAL PATH GENERATOR
+# ==============================================================================
+from collections import deque
+from typing import Any, Dict, List, Tuple
 
 
-@router.get("/task/{task_id}")
-def get_task_pert_network(task_id: int, db: Session = Depends(get_db)):
-# Defines the get_task_pert_network function.
-    """Calculate schedule dates, slack, critical steps, and edges for a task."""
-    task = db.query(TaskModel).filter(TaskModel.Task_Id == task_id).first()
-    # Stores the computed value in task.
-    if not task:
-    # Checks whether the condition is true before running this branch.
-        raise HTTPException(status_code=404, detail=f"Task {task_id} not found.")
-        # Raises an exception to report an error.
+StepData = Dict[str, Any]
+NetworkNode = Dict[str, Any]
+DependencyEdge = Dict[str, str]
+PertResult = Dict[str, Any]
 
-    steps: List[StepModel] = (
-    # Continues the surrounding application logic.
-        db.query(StepModel)
-        # Calls db.query and processes the operation.
-        .filter(StepModel.Task_Id == task_id)
-        # Continues the surrounding application logic.
-        .order_by(StepModel.STEP_ID.asc())
-        # Continues the surrounding application logic.
-        .all()
-        # Continues the surrounding application logic.
-    )
-    # Closes the surrounding data structure or expression.
-    if not steps:
-    # Checks whether the condition is true before running this branch.
-        raise HTTPException(status_code=404, detail=f"No steps found for Task {task_id}.")
-        # Raises an exception to report an error.
 
-    # Extract pure Python primitives so Pylance sees int/str rather than Column[...]
-    step_ids: List[int] = [int(cast(int, step.STEP_ID)) for step in steps]
-    # Continues the surrounding application logic.
-    step_name_map: Dict[int, str] = {
-    # Continues the surrounding application logic.
-        int(cast(int, step.STEP_ID)): str(cast(str, step.Step_Name)) for step in steps
-        # Calls int and processes the operation.
-    }
-    # Closes the surrounding data structure or expression.
-    duration_map: Dict[int, int] = {
-    # Continues the surrounding application logic.
-        int(cast(int, step.STEP_ID)): max(int(cast(int, step.Duration) or 1), 1)
-        # Calls int and processes the operation.
-        for step in steps
-        # Iterates over items from the specified collection.
-    }
-    # Closes the surrounding data structure or expression.
-    # Actual elapsed days from completed activities feed the schedule calc.
-    latest_activities = (
-        db.query(ActivityModel)
-        .filter(ActivityModel.Task_Id == task_id)
-        .order_by(ActivityModel.Activity_Id.desc())
-        .all()
-    )
-    status_by_step: Dict[int, str] = {}
-    actual_duration_map: Dict[int, int] = {}
-    for activity in latest_activities:
-        step_id = int(cast(int, activity.Step_Id))
-        if step_id not in status_by_step:
-            raw_status = activity.Status
-            status_by_step[step_id] = (
-                str(cast(str, raw_status)) if raw_status is not None else "Scheduled"
-            )
-        # Newest-first order means the first match is the latest finished run.
-        if (
-            step_id not in actual_duration_map
-            and activity.Status in ("Completed", "Done")
-            and activity.Start is not None
-            and activity.End is not None
-        ):
-            elapsed_seconds = (activity.End - activity.Start).total_seconds()
-            actual_duration_map[step_id] = max(1, math.ceil(elapsed_seconds / 86400))
-    # Completed steps schedule by real elapsed days; others use the plan.
-    effective_duration_map: Dict[int, int] = {
-        step_id: actual_duration_map.get(step_id, duration_map[step_id])
-        for step_id in step_ids
-    }
-    name_to_id: Dict[str, int] = {
-    # Continues the surrounding application logic.
-        str(cast(str, step.Step_Name)).strip().lower(): int(cast(int, step.STEP_ID))
-        # Calls str and processes the operation.
-        for step in steps
-        # Iterates over items from the specified collection.
-    }
-    # Closes the surrounding data structure or expression.
-    index_to_id: Dict[str, int] = {
-    # Continues the surrounding application logic.
-        str(step_index + 1): int(cast(int, step.STEP_ID))
-        # Calls str and processes the operation.
-        for step_index, step in enumerate(steps)
-        # Iterates over items from the specified collection.
-    }
-    # Closes the surrounding data structure or expression.
+# ==============================================================================
+# POSTGRESQL DATABASE INTEGRATION
+# ==============================================================================
+def fetch_task_steps_for_pert(conn: Any, task_id: int) -> List[StepData]:
+    """Query PostgreSQL for all steps of a task and normalize them for PERT.
 
-    # 1. Load normalized edges from Step_Dependency
-    dep_rows = (
-    # Stores the computed value in dep_rows.
-        db.query(StepDependencyModel)
-        # Calls db.query and processes the operation.
-        .filter(StepDependencyModel.Step_Id.in_(step_ids))
-        # Continues the surrounding application logic.
-        .all()
-        # Continues the surrounding application logic.
-    )
-    # Closes the surrounding data structure or expression.
+    Works with ``psycopg`` (v3), ``psycopg2``, or compatible DB-API connections.
+    Combines dependencies from ``public."Step_Dependency"`` (preferred) and the
+    legacy ``public."Step"."Dependencies"`` column. Reads the latest status from
+    ``public."Activity"`` and assigned employee names from ``public."Assignment"``
+    joined with ``public."Employee"``.
+    """
+    query = """
+        SELECT
+            s."STEP_ID" AS db_step_id,
+            s."Step_Name" AS step_name,
+            COALESCE(s."Duration", 1) AS duration_days,
+            s."Dependencies" AS legacy_dependencies,
+            COALESCE(
+                (
+                    SELECT string_agg(DISTINCT sd."Depends_On_Step_Id"::text, ',')
+                    FROM public."Step_Dependency" sd
+                    WHERE sd."Step_Id" = s."STEP_ID"
+                ),
+                ''
+            ) AS table_dependencies,
+            COALESCE(
+                (
+                    SELECT a."Status"
+                    FROM public."Activity" a
+                    WHERE a."Step_Id" = s."STEP_ID"
+                      AND a."Task_Id" = s."Task_Id"
+                    ORDER BY a."Activity_Id" DESC
+                    LIMIT 1
+                ),
+                'Pending'
+            ) AS status,
+            COALESCE(
+                (
+                    SELECT string_agg(DISTINCT e."EMP_Name", ', ')
+                    FROM public."Activity" a
+                    JOIN public."Assignment" asn
+                      ON asn."Activity_Id" = a."Activity_Id"
+                    JOIN public."Employee" e
+                      ON e."EMP_ID" = asn."Employee_Id"
+                    WHERE a."Step_Id" = s."STEP_ID"
+                      AND a."Task_Id" = s."Task_Id"
+                ),
+                ''
+            ) AS assignee
+        FROM public."Step" s
+        WHERE s."Task_Id" = %s
+        ORDER BY s."STEP_ID" ASC;
+    """
 
-    predecessors: Dict[int, Set[int]] = {step_id: set() for step_id in step_ids}
-    # Continues the surrounding application logic.
-    successors: Dict[int, Set[int]] = {step_id: set() for step_id in step_ids}
-    # Continues the surrounding application logic.
+    steps: List[StepData] = []
+    with conn.cursor() as cur:
+        cur.execute(query, (task_id,))
+        rows = cur.fetchall()
 
-    for dependency in dep_rows:
-    # Iterates over items from the specified collection.
-        predecessor_id = int(cast(int, dependency.Depends_On_Step_Id))
-        # Stores the computed value in predecessor_id.
-        step_id = int(cast(int, dependency.Step_Id))
-        # Stores the computed value in step_id.
-        if predecessor_id in predecessors and step_id in predecessors and predecessor_id != step_id:
-        # Checks whether the condition is true before running this branch.
-            predecessors[step_id].add(predecessor_id)
-            # Continues the surrounding application logic.
-            successors[predecessor_id].add(step_id)
-            # Continues the surrounding application logic.
+    for (
+        db_step_id,
+        step_name,
+        duration_days,
+        legacy_deps,
+        table_deps,
+        status,
+        assignee,
+    ) in rows:
+        dep_parts: List[str] = []
+        if table_deps:
+            dep_parts.append(table_deps)
+        elif legacy_deps and legacy_deps.strip().lower() != "none":
+            dep_parts.append(legacy_deps.strip())
 
-    # Fallback: if Step_Dependency has no rows for an unmigrated task, parse Step.Dependencies text
-    if not dep_rows:
-    # Checks whether the condition is true before running this branch.
-        for step in steps:
-        # Iterates over items from the specified collection.
-            step_id = int(cast(int, step.STEP_ID))
-            # Stores the computed value in step_id.
-            raw_dependencies = getattr(step, "Dependencies", None)
-            dependency_text = str(
-            # Stores the computed value in dependency_text.
-                cast(str, raw_dependencies) if raw_dependencies is not None else ""
-            ).strip()
-            # Continues the surrounding application logic.
-            if not dependency_text or dependency_text.lower() in {"none", "null", "n/a"}:
-                continue
-                # Skips to the next iteration of the current loop.
-            for dependency_label in dependency_text.split(","):
-                normalized_label = dependency_label.strip().lower()
-                # Stores the computed value in normalized_label.
-                predecessor_id = name_to_id.get(normalized_label) or index_to_id.get(normalized_label)
-                # Stores the computed value in predecessor_id.
-                if (
-                # Checks whether the condition is true before running this branch.
-                    predecessor_id is None
-                    # Continues the surrounding application logic.
-                    and normalized_label.isdigit()
-                    # Continues the surrounding application logic.
-                    and int(normalized_label) in predecessors
-                    # Continues the surrounding application logic.
-                ):
-                # Continues constructing the data structure or argument list.
-                    predecessor_id = int(normalized_label)
-                    # Stores the computed value in predecessor_id.
-                if predecessor_id is not None and predecessor_id != step_id:
-                # Checks whether the condition is true before running this branch.
-                    predecessors[step_id].add(predecessor_id)
-                    # Continues the surrounding application logic.
-                    successors[predecessor_id].add(step_id)
-                    # Continues the surrounding application logic.
-
-    # 2. Kahn's Topological Sort (rejects cycles)
-    in_degree: Dict[int, int] = {
-    # Continues the surrounding application logic.
-        step_id: len(predecessors[step_id]) for step_id in step_ids
-        # Continues the surrounding application logic.
-    }
-    # Closes the surrounding data structure or expression.
-    queue: deque[int] = deque(
-    # Continues the surrounding application logic.
-        step_id for step_id in step_ids if in_degree[step_id] == 0
-        # Continues the surrounding application logic.
-    )
-    # Closes the surrounding data structure or expression.
-    topo_order: List[int] = []
-    # Continues the surrounding application logic.
-
-    while queue:
-    # Repeats this block while the condition remains true.
-        current_step_id = queue.popleft()
-        # Stores the computed value in current_step_id.
-        topo_order.append(current_step_id)
-        # Calls topo_order.append and processes the operation.
-        for successor_id in sorted(successors[current_step_id]):
-        # Iterates over items from the specified collection.
-            in_degree[successor_id] -= 1
-            # Updates in_degree[successor_id] using the current operation.
-            if in_degree[successor_id] == 0:
-            # Checks whether the condition is true before running this branch.
-                queue.append(successor_id)
-                # Calls queue.append and processes the operation.
-
-    if len(topo_order) != len(step_ids):
-    # Checks whether the condition is true before running this branch.
-        raise HTTPException(
-        # Raises an exception to report an error.
-            status_code=400,
-            # Stores the computed value in status_code.
-            detail="Circular dependency detected in task steps; PERT requires a DAG.",
-        )
-        # Closes the surrounding data structure or expression.
-
-    # 3. Forward Pass (ES, EF) and visual column depth (layer)
-    earliest_start: Dict[int, int] = {}
-    # Continues the surrounding application logic.
-    earliest_finish: Dict[int, int] = {}
-    # Continues the surrounding application logic.
-    layer_by_step: Dict[int, int] = {}
-    # Continues the surrounding application logic.
-
-    for step_id in topo_order:
-    # Iterates over items from the specified collection.
-        if not predecessors[step_id]:
-        # Checks whether the condition is true before running this branch.
-            earliest_start[step_id] = 0
-            # Stores the computed value in earliest_start[step_id].
-            layer_by_step[step_id] = 0
-            # Stores the computed value in layer_by_step[step_id].
-        else:
-        # Runs when none of the preceding branches match.
-            earliest_start[step_id] = max(
-            # Stores the computed value in earliest_start[step_id].
-                earliest_finish[predecessor_id]
-                # Continues the surrounding application logic.
-                for predecessor_id in predecessors[step_id]
-                # Iterates over items from the specified collection.
-            )
-            # Closes the surrounding data structure or expression.
-            layer_by_step[step_id] = max(
-            # Stores the computed value in layer_by_step[step_id].
-                layer_by_step[predecessor_id]
-                # Continues the surrounding application logic.
-                for predecessor_id in predecessors[step_id]
-                # Iterates over items from the specified collection.
-            ) + 1
-            # Continues the surrounding application logic.
-        earliest_finish[step_id] = earliest_start[step_id] + effective_duration_map[step_id]
-        # Stores the computed value in earliest_finish[step_id].
-
-    total_duration: int = max(earliest_finish.values()) if earliest_finish else 0
-    # Continues the surrounding application logic.
-
-    # Backward pass calculates latest allowed times and schedule slack.
-    latest_start: Dict[int, int] = {}
-    # Continues the surrounding application logic.
-    latest_finish: Dict[int, int] = {}
-    # Continues the surrounding application logic.
-
-    for step_id in reversed(topo_order):
-    # Iterates over items from the specified collection.
-        if not successors[step_id]:
-        # Checks whether the condition is true before running this branch.
-            latest_finish[step_id] = total_duration
-            # Stores the computed value in latest_finish[step_id].
-        else:
-        # Runs when none of the preceding branches match.
-            latest_finish[step_id] = min(
-            # Stores the computed value in latest_finish[step_id].
-                latest_start[successor_id]
-                # Continues the surrounding application logic.
-                for successor_id in successors[step_id]
-                # Iterates over items from the specified collection.
-            )
-            # Closes the surrounding data structure or expression.
-        latest_start[step_id] = latest_finish[step_id] - effective_duration_map[step_id]
-        # Stores the computed value in latest_start[step_id].
-
-    slack_by_step: Dict[int, int] = {
-    # Continues the surrounding application logic.
-        step_id: latest_start[step_id] - earliest_start[step_id]
-        # Continues the surrounding application logic.
-        for step_id in step_ids
-        # Iterates over items from the specified collection.
-    }
-    # Closes the surrounding data structure or expression.
-    critical_step_ids: List[int] = [
-    # Continues the surrounding application logic.
-        step_id for step_id in topo_order if slack_by_step[step_id] == 0
-        # Continues the surrounding application logic.
-    ]
-    # Closes the surrounding data structure or expression.
-
-    # 5. Assign visual lanes within each column and build nodes + edges
-    layer_counts: Dict[int, int] = defaultdict(int)
-    # Continues the surrounding application logic.
-    nodes: List[Dict[str, Any]] = []
-    # Continues the surrounding application logic.
-    for step_id in topo_order:
-    # Iterates over items from the specified collection.
-        layer = layer_by_step[step_id]
-        # Stores the computed value in layer.
-        row_lane = layer_counts[layer]
-        # Stores the computed value in row_lane.
-        layer_counts[layer] += 1
-        # Updates layer_counts[layer] using the current operation.
-        nodes.append(
-        # Calls nodes.append and processes the operation.
+        steps.append(
             {
-            # Continues constructing the data structure or argument list.
-                "step_id": step_id,
-                "step_name": step_name_map[step_id],
-                "duration": effective_duration_map[step_id],
-                "planned_duration": duration_map[step_id],
-                "actual_duration": actual_duration_map.get(step_id),
-                "dependencies": [
-                    step_name_map[predecessor_id]
-                    # Continues the surrounding application logic.
-                    for predecessor_id in sorted(predecessors[step_id])
-                    # Iterates over items from the specified collection.
-                ],
-                # Continues constructing the data structure or argument list.
-                "es": earliest_start[step_id],
-                "ef": earliest_finish[step_id],
-                "ls": latest_start[step_id],
-                "lf": latest_finish[step_id],
-                "slack": slack_by_step[step_id],
-                "is_critical": slack_by_step[step_id] == 0,
-                "layer": layer,
-                "lane": row_lane,
-                "status": status_by_step.get(step_id, "Blueprint Only"),
+                "step_id": f"STP-{int(db_step_id):02d}",
+                "db_step_id": db_step_id,
+                "step_name": step_name,
+                "duration_days": max(1, int(duration_days or 1)),
+                "status": status or "Pending",
+                "assignee": assignee or "",
+                "dependencies": ",".join(dep_parts),
             }
-            # Closes the surrounding data structure or expression.
         )
-        # Closes the surrounding data structure or expression.
 
-    edges: List[Dict[str, Any]] = []
-    # Continues the surrounding application logic.
-    for predecessor_id in topo_order:
-    # Iterates over items from the specified collection.
-        for successor_id in sorted(successors[predecessor_id]):
-        # Iterates over items from the specified collection.
-            is_critical_edge = (
-            # Stores the computed value in is_critical_edge.
-                slack_by_step[predecessor_id] == 0
-                # Stores the computed value in slack_by_step[predecessor_id].
-                and slack_by_step[successor_id] == 0
-                # Continues the surrounding application logic.
-                and earliest_finish[predecessor_id] == earliest_start[successor_id]
-                # Continues the surrounding application logic.
-            )
-            # Closes the surrounding data structure or expression.
-            edges.append(
-            # Calls edges.append and processes the operation.
-                {
-                # Continues constructing the data structure or argument list.
-                    "from": predecessor_id,
-                    "to": successor_id,
-                    "is_critical": is_critical_edge,
-                }
-                # Closes the surrounding data structure or expression.
-            )
-            # Closes the surrounding data structure or expression.
+    return steps
+
+
+def generate_pert_for_task(conn: Any, task_id: int) -> PertResult:
+    """Fetch a task's steps from PostgreSQL and return the computed PERT result."""
+    steps = fetch_task_steps_for_pert(conn, task_id)
+    return compute_pert_network(steps)
+
+
+# ==============================================================================
+# CORE PERT NETWORK & SCHEDULE CALCULATION
+# ==============================================================================
+def compute_pert_network(steps: List[StepData]) -> PertResult:
+    """Build a dependency network and calculate its PERT schedule.
+
+    Returns structured nodes/edges only; the browser renders the diagram.
+    """
+    if not steps:
+        return {
+            "nodes": [],
+            "edges": [],
+            "critical_path": [],
+            "project_duration_days": 0,
+        }
+
+    nodes, alias_to_code = _build_nodes(steps)
+    edges = _resolve_dependencies(steps, nodes, alias_to_code)
+    ordered_codes = _topological_order(nodes)
+    project_duration = _calculate_schedule(nodes, ordered_codes)
+
+    ordered_nodes = [nodes[step_code] for step_code in ordered_codes]
+    critical_path = [
+        step_code for step_code in ordered_codes if nodes[step_code]["is_critical"]
+    ]
 
     return {
-    # Returns the computed result to the caller.
-        "task_id": int(cast(int, task.Task_Id)),
-        "task_name": str(cast(str, task.task_name)),
-        "total_duration": total_duration,
-        "critical_path_step_ids": critical_step_ids,
-        "nodes": nodes,
+        "nodes": ordered_nodes,
         "edges": edges,
+        "critical_path": critical_path,
+        "project_duration_days": project_duration,
     }
-    # Closes the surrounding data structure or expression.
-# End of get_task_pert_network
+
+
+def _build_nodes(
+    steps: List[StepData],
+) -> Tuple[Dict[str, NetworkNode], Dict[str, str]]:
+    """Normalize step data and map each step code or database ID to its code."""
+    nodes: Dict[str, NetworkNode] = {}
+    alias_to_code: Dict[str, str] = {}
+
+    for step_index, step_data in enumerate(steps):
+        step_code = str(
+            step_data.get("step_id") or f"STP-{step_index + 1:02d}"
+        ).strip()
+        database_step_id = step_data.get("db_step_id")
+        duration_days = max(
+            1,
+            int(step_data.get("duration_days") or step_data.get("duration") or 1),
+        )
+        raw_actual_duration = step_data.get("actual_duration_days")
+        try:
+            actual_duration_days = (
+                max(1, int(raw_actual_duration))
+                if raw_actual_duration is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            actual_duration_days = None
+        # Completed steps are scheduled by their real elapsed days; pending
+        # steps fall back to the planned estimate.
+        effective_duration = actual_duration_days or duration_days
+        step_status = str(step_data.get("status") or "Pending").strip()
+        assignee_data = step_data.get("assignee")
+        if isinstance(assignee_data, dict):
+            assignee_name = assignee_data.get("name")
+        else:
+            assignee_name = assignee_data or ""
+
+        nodes[step_code] = {
+            "step_id": step_code,
+            "db_step_id": database_step_id,
+            "step_name": str(
+                step_data.get("step_name") or f"Step {step_index + 1}"
+            ).strip(),
+            "duration": effective_duration,
+            "planned_duration": duration_days,
+            "actual_duration": actual_duration_days,
+            "status": step_status,
+            "assignee": assignee_name,
+            "predecessors": [],
+            "successors": [],
+            "es": 0,
+            "ef": effective_duration,
+            "ls": 0,
+            "lf": effective_duration,
+            "slack": 0,
+            "is_critical": False,
+            "level": 0,
+        }
+        alias_to_code[step_code.upper()] = step_code
+        if database_step_id is not None:
+            alias_to_code[str(database_step_id)] = step_code
+            alias_to_code[f"STP-{int(database_step_id):02d}"] = step_code
+
+    return nodes, alias_to_code
+
+
+def _resolve_dependencies(
+    steps: List[StepData],
+    nodes: Dict[str, NetworkNode],
+    alias_to_code: Dict[str, str],
+) -> List[DependencyEdge]:
+    """Resolve references and populate predecessor, successor, and edge data."""
+    edges: List[DependencyEdge] = []
+    for step_code, step_node in nodes.items():
+        step_data = next(
+            (
+                candidate
+                for candidate in steps
+                if str(candidate.get("step_id") or "").strip() == step_code
+            ),
+            {},
+        )
+        dependency_text = str(
+            step_data.get("dependency") or step_data.get("dependencies") or ""
+        ).strip()
+        if not dependency_text or dependency_text.lower() == "none":
+            continue
+
+        for dependency_token in dependency_text.split(","):
+            normalized_dependency = dependency_token.strip().upper()
+            predecessor_code = alias_to_code.get(normalized_dependency)
+            if (
+                predecessor_code
+                and predecessor_code != step_code
+                and predecessor_code not in step_node["predecessors"]
+            ):
+                step_node["predecessors"].append(predecessor_code)
+                nodes[predecessor_code]["successors"].append(step_code)
+                edges.append({"from": predecessor_code, "to": step_code})
+
+    return edges
+
+
+def _topological_order(nodes: Dict[str, NetworkNode]) -> List[str]:
+    """Order steps before their successors using Kahn's algorithm."""
+    in_degree = {
+        step_code: len(step_node["predecessors"])
+        for step_code, step_node in nodes.items()
+    }
+    queue = deque(
+        step_code
+        for step_code, dependency_count in in_degree.items()
+        if dependency_count == 0
+    )
+    topo_order: List[str] = []
+
+    while queue:
+        current_step_code = queue.popleft()
+        topo_order.append(current_step_code)
+        for successor_code in nodes[current_step_code]["successors"]:
+            in_degree[successor_code] -= 1
+            if in_degree[successor_code] == 0:
+                queue.append(successor_code)
+
+    if len(topo_order) < len(nodes):
+        for step_code in nodes:
+            if step_code not in topo_order:
+                topo_order.append(step_code)
+
+    return topo_order
+
+
+def _calculate_schedule(
+    nodes: Dict[str, NetworkNode],
+    ordered_codes: List[str],
+) -> int:
+    """Populate ES, EF, LS, LF, slack, and critical-step fields; return duration."""
+    # Forward pass
+    for step_code in ordered_codes:
+        step_node = nodes[step_code]
+        if step_node["predecessors"]:
+            step_node["es"] = max(
+                nodes[p]["ef"] for p in step_node["predecessors"]
+            )
+            step_node["level"] = max(
+                nodes[p]["level"] + 1 for p in step_node["predecessors"]
+            )
+        else:
+            step_node["es"] = 0
+            step_node["level"] = 0
+        step_node["ef"] = step_node["es"] + step_node["duration"]
+
+    project_duration = max(
+        (step_node["ef"] for step_node in nodes.values()),
+        default=0,
+    )
+
+    # Backward pass
+    for step_code in reversed(ordered_codes):
+        step_node = nodes[step_code]
+        if step_node["successors"]:
+            step_node["lf"] = min(
+                nodes[s]["ls"] for s in step_node["successors"]
+            )
+        else:
+            step_node["lf"] = project_duration
+        step_node["ls"] = step_node["lf"] - step_node["duration"]
+        step_node["slack"] = step_node["ls"] - step_node["es"]
+        step_node["is_critical"] = step_node["slack"] == 0
+
+    return project_duration
+
+
+# ==============================================================================
+# EXAMPLE USAGE
+# ==============================================================================
+if __name__ == "__main__":
+    import psycopg2
+
+    with psycopg2.connect(
+        dbname="your_db",
+        user="your_user",
+        password="your_password",
+        host="localhost",
+        port=5432,
+    ) as conn:
+        result = generate_pert_for_task(conn, task_id=1)
+
+    print("Critical path:", " -> ".join(result["critical_path"]))
+    print("Total duration (days):", result["project_duration_days"])
