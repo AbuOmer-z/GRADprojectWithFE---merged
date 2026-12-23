@@ -2471,25 +2471,45 @@
       return;
     }
 
-    // Attach the current step so the report is tied to the correct step in the ledger.
-    const task = allTasks.find((t) => String(t.db_task_id) === String(task_id));
-    const currentStep = task?.steps?.[Number(task.current_step_index)];
-    const step_id = currentStep?.db_step_id ?? null;
-
     try {
-      await apiFetch("/reports/ledger", {
-        method: "POST",
-        body: JSON.stringify({
-          task_id: Number(task_id),
-          emp_id: Number(currentUser.emp_id),
-          report_type,
-          report_content,
-          step_id,
-        }),
-      });
+      let alertMessage = "Your report has been saved.";
+      if (report_type === "Progress Update") {
+        // A Progress Update report completes the current step and moves the task
+        // forward to its next step (same server-validated flow as the
+        // "Complete Current Step" modal). On the final step it is recorded as a
+        // Completion Sign-Off and the task is fully completed.
+        const result = await apiFetch(
+          `/tasks/${encodeURIComponent(task_id)}/advance?emp_id=${encodeURIComponent(currentUser.emp_id)}`,
+          {
+            method: "POST",
+            body: JSON.stringify({ report_content }),
+          }
+        );
+        const advancedType = result?.completion_report_type || report_type;
+        alertMessage =
+          advancedType === "Completion Sign-Off"
+            ? "Completion Sign-Off submitted and the final step was completed."
+            : "Progress Update submitted and the task moved to the next step.";
+      } else {
+        // Attach the current step so the report is tied to the correct step in the ledger.
+        const task = allTasks.find((t) => String(t.db_task_id) === String(task_id));
+        const currentStep = task?.steps?.[Number(task.current_step_index)];
+        const step_id = currentStep?.db_step_id ?? null;
+
+        await apiFetch("/reports/ledger", {
+          method: "POST",
+          body: JSON.stringify({
+            task_id: Number(task_id),
+            emp_id: Number(currentUser.emp_id),
+            report_type,
+            report_content,
+            step_id,
+          }),
+        });
+      }
       getElementById("report-content-input").value = "";
       await refreshAllData();
-      showAlert("Report Submitted", "Your report has been saved.");
+      showAlert("Report Submitted", alertMessage);
     } catch (err) {
       showAlert("Submission Error", err?.message || err, true);
     }
