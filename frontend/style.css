@@ -1216,6 +1216,13 @@ svg {
   color: var(--text-muted);
 }
 
+.progress-update-hint {
+  margin-top: 6px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--danger);
+}
+
 /* ==========================================================================
    TASKS & PERT DIAGRAM CARDS
    ========================================================================== */

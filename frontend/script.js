@@ -2462,6 +2462,18 @@
     updateReportStepDisplay(getElementById("report-task-select").value);
   });
 
+  /**
+   * Show the Progress Update warning only while that report type is selected.
+   * @returns {void}
+   */
+  function updateReportProgressHint() {
+    const reportType = getElementById("report-type-select").value;
+    getElementById("report-progress-hint").hidden = reportType !== "Progress Update";
+  }
+
+  getElementById("report-type-select").addEventListener("change", updateReportProgressHint);
+  updateReportProgressHint();
+
   getElementById("submit-report-btn").addEventListener("click", async () => {
     const task_id = getElementById("report-task-select").value;
     const report_type = getElementById("report-type-select").value;
