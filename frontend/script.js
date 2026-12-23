@@ -819,6 +819,34 @@
     return Number.isInteger(days) ? days : Number(days.toFixed(2));
   }
 
+  /**
+   * Format a step's planned-vs-actual duration for compact step lists.
+   * @param {Object} step
+   * @returns {string}
+   */
+  function formatStepDurationLabel(step) {
+    const planned = Number(step?.duration_days);
+    const actual = Number(step?.actual_duration_days);
+    if (Number.isInteger(actual) && actual > 0 && actual !== planned) {
+      return `${actual}d actual / ${planned}d planned`;
+    }
+    return `${Number.isInteger(planned) ? planned : 1}d`;
+  }
+
+  /**
+   * Format a step's planned-vs-actual duration for detail panels.
+   * @param {Object} step
+   * @returns {string}
+   */
+  function formatStepDurationDetails(step) {
+    const planned = Number(step?.duration_days);
+    const actual = Number(step?.actual_duration_days);
+    if (Number.isInteger(actual) && actual > 0 && actual !== planned) {
+      return `${actual} days (planned ${planned})`;
+    }
+    return `${Number.isInteger(planned) ? planned : 1} days`;
+  }
+
   function localDateString(date = new Date()) {
     const year = date.getFullYear();
     const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -921,7 +949,7 @@
             .map(
               (step) => `
             <li class="step-item">
-              <span><strong>${step.step_id}:</strong> ${escapeHtml(step.step_name)} (${step.duration_days}d)</span>
+              <span><strong>${step.step_id}:</strong> ${escapeHtml(step.step_name)} (${formatStepDurationLabel(step)})</span>
               <span class="status-badge ${step.status === "COMPLETED" ? "completed" : step.status === "IN PROGRESS" ? "in-progress" : "pending"}">${step.status}</span>
             </li>`
             )
@@ -1346,7 +1374,7 @@
                   <span class="status-badge ${stepStatusClass}">${escapeHtml(stepStatus)}</span>
                 </div>
                 <div class="activity-step-details">
-                  <div><span>Duration</span><strong>${escapeHtml(step.duration_days)} days</strong></div>
+                  <div><span>Duration</span><strong>${escapeHtml(formatStepDurationDetails(step))}</strong></div>
                   <div><span>Depends on</span><strong>${escapeHtml(dependency)}</strong></div>
                   <div><span>Assignee(s)</span><strong>${assigneeLabel}</strong></div>
                 </div>

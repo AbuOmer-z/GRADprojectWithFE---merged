@@ -5,6 +5,7 @@
 # ==============================================================================
 import mimetypes
 import logging
+import math
 import os
 from pathlib import Path
 
@@ -326,6 +327,18 @@ def _build_live_tasks_list(db: Session, filter_emp_id: Optional[int] = None):
             step_assignees = []
             raw_status = activity.Status if activity and activity.Status else "Pending"
 
+            # Completed activities feed their real elapsed days back into the
+            # PERT schedule (rounded up to whole days, minimum one day).
+            actual_duration_days = None
+            if (
+                activity
+                and raw_status in ("Completed", "Done")
+                and activity.Start is not None
+                and activity.End is not None
+            ):
+                elapsed_seconds = (activity.End - activity.Start).total_seconds()
+                actual_duration_days = max(1, math.ceil(elapsed_seconds / 86400))
+
             if activity:
                 if raw_status in ("Completed", "Done"):
                     completed_count += 1
@@ -365,6 +378,7 @@ def _build_live_tasks_list(db: Session, filter_emp_id: Optional[int] = None):
                     "step_id": f"STP-{step_index + 1:02d}",
                     "step_name": step.Step_Name,
                     "duration_days": step.Duration or 1,
+                    "actual_duration_days": actual_duration_days,
                     "dependency": (
                         ",".join(
                             f"STP-{position_by_step_id[predecessor_id] + 1:02d}"

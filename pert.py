@@ -1,5 +1,7 @@
 """Build task dependency networks and calculate PERT schedule analytics."""
 
+import math
+# Imports the math module for ceiling-based day rounding.
 from collections import defaultdict, deque
 # Imports defaultdict, deque from the collections module.
 from typing import Any, Dict, List, Set, cast
@@ -73,6 +75,36 @@ def get_task_pert_network(task_id: int, db: Session = Depends(get_db)):
         # Iterates over items from the specified collection.
     }
     # Closes the surrounding data structure or expression.
+    # Actual elapsed days from completed activities feed the schedule calc.
+    latest_activities = (
+        db.query(ActivityModel)
+        .filter(ActivityModel.Task_Id == task_id)
+        .order_by(ActivityModel.Activity_Id.desc())
+        .all()
+    )
+    status_by_step: Dict[int, str] = {}
+    actual_duration_map: Dict[int, int] = {}
+    for activity in latest_activities:
+        step_id = int(cast(int, activity.Step_Id))
+        if step_id not in status_by_step:
+            raw_status = activity.Status
+            status_by_step[step_id] = (
+                str(cast(str, raw_status)) if raw_status is not None else "Scheduled"
+            )
+        # Newest-first order means the first match is the latest finished run.
+        if (
+            step_id not in actual_duration_map
+            and activity.Status in ("Completed", "Done")
+            and activity.Start is not None
+            and activity.End is not None
+        ):
+            elapsed_seconds = (activity.End - activity.Start).total_seconds()
+            actual_duration_map[step_id] = max(1, math.ceil(elapsed_seconds / 86400))
+    # Completed steps schedule by real elapsed days; others use the plan.
+    effective_duration_map: Dict[int, int] = {
+        step_id: actual_duration_map.get(step_id, duration_map[step_id])
+        for step_id in step_ids
+    }
     name_to_id: Dict[str, int] = {
     # Continues the surrounding application logic.
         str(cast(str, step.Step_Name)).strip().lower(): int(cast(int, step.STEP_ID))
@@ -235,7 +267,7 @@ def get_task_pert_network(task_id: int, db: Session = Depends(get_db)):
                 # Iterates over items from the specified collection.
             ) + 1
             # Continues the surrounding application logic.
-        earliest_finish[step_id] = earliest_start[step_id] + duration_map[step_id]
+        earliest_finish[step_id] = earliest_start[step_id] + effective_duration_map[step_id]
         # Stores the computed value in earliest_finish[step_id].
 
     total_duration: int = max(earliest_finish.values()) if earliest_finish else 0
@@ -263,7 +295,7 @@ def get_task_pert_network(task_id: int, db: Session = Depends(get_db)):
                 # Iterates over items from the specified collection.
             )
             # Closes the surrounding data structure or expression.
-        latest_start[step_id] = latest_finish[step_id] - duration_map[step_id]
+        latest_start[step_id] = latest_finish[step_id] - effective_duration_map[step_id]
         # Stores the computed value in latest_start[step_id].
 
     slack_by_step: Dict[int, int] = {
@@ -281,36 +313,7 @@ def get_task_pert_network(task_id: int, db: Session = Depends(get_db)):
     ]
     # Closes the surrounding data structure or expression.
 
-    # 5. Overlay latest Activity execution status for each step
-    latest_activities = (
-    # Stores the computed value in latest_activities.
-        db.query(ActivityModel)
-        # Calls db.query and processes the operation.
-        .filter(ActivityModel.Task_Id == task_id)
-        # Continues the surrounding application logic.
-        .order_by(ActivityModel.Activity_Id.desc())
-        # Continues the surrounding application logic.
-        .all()
-        # Continues the surrounding application logic.
-    )
-    # Closes the surrounding data structure or expression.
-    status_by_step: Dict[int, str] = {}
-    # Continues the surrounding application logic.
-    for activity in latest_activities:
-    # Iterates over items from the specified collection.
-        step_id = int(cast(int, activity.Step_Id))
-        # Stores the computed value in step_id.
-        if step_id not in status_by_step:
-        # Checks whether the condition is true before running this branch.
-            raw_status = activity.Status
-            # Stores the computed value in raw_status.
-            status_by_step[step_id] = (
-            # Stores the computed value in status_by_step[step_id].
-                str(cast(str, raw_status)) if raw_status is not None else "Scheduled"
-            )
-            # Closes the surrounding data structure or expression.
-
-    # 6. Assign visual lanes within each column and build nodes + edges
+    # 5. Assign visual lanes within each column and build nodes + edges
     layer_counts: Dict[int, int] = defaultdict(int)
     # Continues the surrounding application logic.
     nodes: List[Dict[str, Any]] = []
@@ -329,7 +332,9 @@ def get_task_pert_network(task_id: int, db: Session = Depends(get_db)):
             # Continues constructing the data structure or argument list.
                 "step_id": step_id,
                 "step_name": step_name_map[step_id],
-                "duration": duration_map[step_id],
+                "duration": effective_duration_map[step_id],
+                "planned_duration": duration_map[step_id],
+                "actual_duration": actual_duration_map.get(step_id),
                 "dependencies": [
                     step_name_map[predecessor_id]
                     # Continues the surrounding application logic.

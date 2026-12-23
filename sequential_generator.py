@@ -183,6 +183,18 @@ def _build_nodes(
             1,
             int(step_data.get("duration_days") or step_data.get("duration") or 1),
         )
+        raw_actual_duration = step_data.get("actual_duration_days")
+        try:
+            actual_duration_days = (
+                max(1, int(raw_actual_duration))
+                if raw_actual_duration is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            actual_duration_days = None
+        # Completed steps are scheduled by their real elapsed days; pending
+        # steps fall back to the planned estimate.
+        effective_duration = actual_duration_days or duration_days
         step_status = str(step_data.get("status") or "Pending").strip()
         assignee_data = step_data.get("assignee")
         if isinstance(assignee_data, dict):
@@ -196,15 +208,17 @@ def _build_nodes(
             "step_name": str(
                 step_data.get("step_name") or f"Step {step_index + 1}"
             ).strip(),
-            "duration": duration_days,
+            "duration": effective_duration,
+            "planned_duration": duration_days,
+            "actual_duration": actual_duration_days,
             "status": step_status,
             "assignee": assignee_name,
             "predecessors": [],
             "successors": [],
             "es": 0,
-            "ef": duration_days,
+            "ef": effective_duration,
             "ls": 0,
-            "lf": duration_days,
+            "lf": effective_duration,
             "slack": 0,
             "is_critical": False,
             "level": 0,
@@ -721,7 +735,10 @@ def render_pert_svg(
             f'aria-label="{escape(sid)}: {escape(node["step_name"])}">'
             f'<title>{escape(node["step_name"])} ({escape(sid)}) | '
             f'ES: {node["es"]}, EF: {node["ef"]}, LS: {node["ls"]}, '
-            f'LF: {node["lf"]}, D: {node["duration"]}, Slack: {node["slack"]}</title>'
+            f'LF: {node["lf"]}, D: {node["duration"]}, Slack: {node["slack"]}, '
+            f'Planned: {node.get("planned_duration", node["duration"])}, '
+            f'Actual: {node["actual_duration"] if node.get("actual_duration") is not None else "—"}'
+            f'</title>'
         )
         parts.append(
             f'<rect x="{nx:.1f}" y="{ny:.1f}" width="{box_w}" height="{box_h}" '
@@ -758,9 +775,17 @@ def render_pert_svg(
         parts.append("</text>")
 
         r3_text_y = y_r2 + row3_h / 2 + 3.5
+        # Show "actual (planned)" in the duration cell once real days differ.
+        actual_duration = node.get("actual_duration")
+        planned_duration = node.get("planned_duration", node["duration"])
+        duration_label = (
+            f"{actual_duration} ({planned_duration})"
+            if actual_duration is not None and actual_duration != planned_duration
+            else str(node["duration"])
+        )
         parts.append(
             f'<text x="{nx + col_w * 0.5:.1f}" y="{r3_text_y:.1f}" fill="#0f172a" font-size="10" font-weight="600" text-anchor="middle">{node["ls"]}</text>'
-            f'<text x="{nx + col_w * 1.5:.1f}" y="{r3_text_y:.1f}" fill="#0f172a" font-size="10" font-weight="700" text-anchor="middle">{node["duration"]}</text>'
+            f'<text x="{nx + col_w * 1.5:.1f}" y="{r3_text_y:.1f}" fill="#0f172a" font-size="10" font-weight="700" text-anchor="middle">{duration_label}</text>'
             f'<text x="{nx + col_w * 2.5:.1f}" y="{r3_text_y:.1f}" fill="#0f172a" font-size="10" font-weight="600" text-anchor="middle">{node["lf"]}</text>'
         )
         parts.append("</g>")
@@ -771,7 +796,7 @@ def render_pert_svg(
     parts.append(
         f'<line x1="20" y1="{height - legend_h + 6}" x2="{width - 20:.1f}" y2="{height - legend_h + 6}" stroke="#e2e8f0" stroke-width="1"/>'
         f'<text x="24" y="{leg_y1}" fill="#334155" font-size="10" font-weight="600">'
-        f'ES: Early Start   EF: Early Finish   LS: Latest Start   LF: Latest Finish   D: Duration   (Thicker border/arrow = Critical Path)</text>'
+        f'ES: Early Start   EF: Early Finish   LS: Latest Start   LF: Latest Finish   D: Days (actual (planned) when completed)   (Thicker border/arrow = Critical Path)</text>'
     )
     legend_items = [
         (status_colors["completed"], "Completed"),
